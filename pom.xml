@@ -77,7 +77,7 @@
 
 		<surefire-version>3.5.1</surefire-version>
 
-		<judo-version-updater-maven-plugin-version>1.0.0.20261208_194612_b6e309a3_develop</judo-version-updater-maven-plugin-version>
+		<judo-version-updater-maven-plugin-version>1.0.0.20261229_164323_bc5f5ced_develop</judo-version-updater-maven-plugin-version>
 
         <!-- Pax exam dependencies -->
 		<karaf-version>4.4.7</karaf-version>
