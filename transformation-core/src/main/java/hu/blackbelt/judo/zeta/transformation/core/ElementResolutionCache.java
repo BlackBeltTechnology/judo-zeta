@@ -26,8 +26,11 @@ import org.eclipse.emf.ecore.EObject;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Cache for transformation trace (source → target mappings).
@@ -89,6 +92,14 @@ public class ElementResolutionCache {
      * Per-key locks for atomic getOrCreate operations (parallel mode only).
      */
     private final Map<IdentityWrapper, Map<String, ReentrantLock>> ruleLocks;
+
+    /**
+     * The rule lock each blocked thread waits for (parallel mode only), see {@link #acquire}.
+     */
+    private final Map<Thread, RuleLock> waitingFor = new ConcurrentHashMap<>();
+
+    /** Time between two cycle checks of a waiting thread. */
+    private static final long CYCLE_CHECK_MILLIS = 5;
 
     /**
      * Track rejected (source, ruleName) pairs to avoid re-evaluating guards.
@@ -236,7 +247,97 @@ public class ElementResolutionCache {
         }
         IdentityWrapper key = new IdentityWrapper(source);
         Map<String, ReentrantLock> ruleMap = ruleLocks.computeIfAbsent(key, k -> new ConcurrentHashMap<>());
-        return ruleMap.computeIfAbsent(ruleName, k -> new ReentrantLock());
+        return ruleMap.computeIfAbsent(ruleName, k -> new RuleLock());
+    }
+
+    /**
+     * Check if another thread is executing a rule for a source element right now.
+     *
+     * <p>A target found by a lookup that does not hold the rule lock is unfinished while this returns true. When the
+     * target was found first and this returns false afterwards, the rule has finished and the target is complete.</p>
+     *
+     * @param source the source element
+     * @param ruleName the rule name
+     * @return true if another thread holds the lock of the pair, always false in sequential mode
+     */
+    boolean isRunningInOtherThread(EObject source, String ruleName) {
+        if (sequentialMode || source == null || ruleName == null) {
+            return false;
+        }
+        Map<String, ReentrantLock> ruleMap = ruleLocks.get(new IdentityWrapper(source));
+        ReentrantLock lock = ruleMap != null ? ruleMap.get(ruleName) : null;
+        return lock != null && lock.isLocked() && !lock.isHeldByCurrentThread();
+    }
+
+    /**
+     * Acquire a rule lock, unless waiting for it would be a deadlock.
+     *
+     * <p>Rules can need each other's target. When they run in different threads, each thread holds the lock the other one
+     * waits for. Such a cycle is detected here. The caller then has to continue with the unfinished target, as a recursive
+     * call does in a single thread.</p>
+     *
+     * @param lock the lock returned by {@link #getLockFor(EObject, String)}
+     * @param canContinueWithoutLock tells if the caller has an unfinished target to continue with, checked for a cycle only
+     * @param timeoutSeconds maximum time to wait
+     * @return the result, the lock is held only for {@link LockResult#ACQUIRED}
+     * @throws InterruptedException if the thread is interrupted while waiting
+     */
+    LockResult acquire(ReentrantLock lock, BooleanSupplier canContinueWithoutLock, long timeoutSeconds)
+            throws InterruptedException {
+        if (lock.tryLock()) {
+            return LockResult.ACQUIRED;
+        }
+        RuleLock ruleLock = (RuleLock) lock;
+        Thread current = Thread.currentThread();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+        waitingFor.put(current, ruleLock);
+        try {
+            while (System.nanoTime() < deadline) {
+                if (ruleLock.tryLock(CYCLE_CHECK_MILLIS, TimeUnit.MILLISECONDS)) {
+                    return LockResult.ACQUIRED;
+                }
+                if (closesCycle(ruleLock, current) && canContinueWithoutLock.getAsBoolean()) {
+                    return LockResult.CYCLE;
+                }
+            }
+            return LockResult.TIMEOUT;
+        } finally {
+            waitingFor.remove(current);
+        }
+    }
+
+    /**
+     * Follow lock owner → lock it waits for, until the chain ends or arrives at the current thread. The threads move while
+     * the chain is read, so a cycle is accepted only when it is found repeatedly: threads of a real cycle are all blocked.
+     */
+    private boolean closesCycle(RuleLock wanted, Thread current) {
+        int walks = 1;
+        for (int walk = 0; walk < walks; walk++) {
+            RuleLock lock = wanted;
+            int length = 0;
+            while (true) {
+                Thread owner = lock.owner();
+                if (owner == current) {
+                    break;
+                }
+                lock = owner != null ? waitingFor.get(owner) : null;
+                if (lock == null || ++length > waitingFor.size() + 1) {
+                    return false;
+                }
+            }
+            walks = Math.max(walks, length + 1);
+        }
+        return true;
+    }
+
+    /** Result of {@link #acquire}. */
+    enum LockResult { ACQUIRED, CYCLE, TIMEOUT }
+
+    /** Lock that tells its owner, needed to detect cycles between threads. */
+    private static final class RuleLock extends ReentrantLock {
+        Thread owner() {
+            return getOwner();
+        }
     }
 
     /**
@@ -846,60 +947,51 @@ public class ElementResolutionCache {
      * @return the number of proxy references that were unwrapped
      */
     public int unwrapAllProxies() {
+        return replaceTargets(DeferredEObject::unwrap);
+    }
+
+    /**
+     * Replace every cached target with the result of the given function.
+     *
+     * @param replacement gives the new target, or the same instance to keep it
+     * @return the number of replaced entries
+     */
+    int replaceTargets(UnaryOperator<EObject> replacement) {
         int count = 0;
-
-        // Unwrap ruleCache: Map<EObject, Map<String, EObject>>
-        for (Map<String, EObject> ruleMap : ruleCache.values()) {
-            for (Map.Entry<String, EObject> entry : ruleMap.entrySet()) {
-                EObject target = entry.getValue();
-                if (target instanceof DeferredEObject.ProxyMarker) {
-                    EObject unwrapped = DeferredEObject.unwrap(target);
-                    entry.setValue(unwrapped);
-                    count++;
-                }
+        for (Map<String, EObject> targets : ruleCache.values()) {
+            count += replaceValues(targets, replacement);
+        }
+        for (Map<String, EObject> targets : primaryCache.values()) {
+            count += replaceValues(targets, replacement);
+        }
+        for (Map<String, Map<String, EObject>> rules : discriminatedCache.values()) {
+            for (Map<String, EObject> targets : rules.values()) {
+                count += replaceValues(targets, replacement);
             }
         }
-
-        // Unwrap typeCache: Map<EObject, Map<String, List<EObject>>>
-        for (Map<String, List<EObject>> typeMap : typeCache.values()) {
-            for (List<EObject> targets : typeMap.values()) {
+        for (Map<String, List<EObject>> types : typeCache.values()) {
+            for (List<EObject> targets : types.values()) {
                 for (int i = 0; i < targets.size(); i++) {
-                    EObject target = targets.get(i);
-                    if (target instanceof DeferredEObject.ProxyMarker) {
-                        EObject unwrapped = DeferredEObject.unwrap(target);
-                        targets.set(i, unwrapped);
+                    EObject replaced = replacement.apply(targets.get(i));
+                    if (replaced != targets.get(i)) {
+                        targets.set(i, replaced);
                         count++;
                     }
                 }
             }
         }
+        return count;
+    }
 
-        // Unwrap primaryCache: Map<EObject, Map<String, EObject>>
-        for (Map<String, EObject> primaryMap : primaryCache.values()) {
-            for (Map.Entry<String, EObject> entry : primaryMap.entrySet()) {
-                EObject target = entry.getValue();
-                if (target instanceof DeferredEObject.ProxyMarker) {
-                    EObject unwrapped = DeferredEObject.unwrap(target);
-                    entry.setValue(unwrapped);
-                    count++;
-                }
+    static <K> int replaceValues(Map<K, EObject> targets, UnaryOperator<EObject> replacement) {
+        int count = 0;
+        for (Map.Entry<K, EObject> entry : targets.entrySet()) {
+            EObject replaced = replacement.apply(entry.getValue());
+            if (replaced != entry.getValue()) {
+                entry.setValue(replaced);
+                count++;
             }
         }
-
-        // Unwrap discriminatedCache: Map<EObject, Map<String, Map<String, EObject>>>
-        for (Map<String, Map<String, EObject>> ruleMap : discriminatedCache.values()) {
-            for (Map<String, EObject> discMap : ruleMap.values()) {
-                for (Map.Entry<String, EObject> entry : discMap.entrySet()) {
-                    EObject target = entry.getValue();
-                    if (target instanceof DeferredEObject.ProxyMarker) {
-                        EObject unwrapped = DeferredEObject.unwrap(target);
-                        entry.setValue(unwrapped);
-                        count++;
-                    }
-                }
-            }
-        }
-
         return count;
     }
 

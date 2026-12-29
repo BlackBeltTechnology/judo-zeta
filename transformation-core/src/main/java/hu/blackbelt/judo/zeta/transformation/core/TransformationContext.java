@@ -50,6 +50,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
+import java.util.function.UnaryOperator;
 
 import static java.util.Optional.ofNullable;
 
@@ -190,6 +191,15 @@ public class TransformationContext {
      * Key is (source, ruleName) for cross-rule isolation.
      */
     private final ConcurrentHashMap<RuleCacheKey, EObject> executingLazyRules = new ConcurrentHashMap<>();
+
+    /**
+     * First target created by each rule execution, possibly unfinished (parallel mode only). Used only when rules in
+     * different threads need each other's target, see {@link #acquireRuleLock}.
+     */
+    private final ConcurrentHashMap<RuleCacheKey, EObject> unfinishedTargets = new ConcurrentHashMap<>();
+
+    /** Maximum time to wait for a rule that runs in another thread. */
+    private static final long RULE_LOCK_TIMEOUT_SECONDS = 30;
 
     /**
      * Global lock for synchronizing EMF Resource containment mutations.
@@ -692,7 +702,7 @@ public class TransformationContext {
         RuleCacheKey key = new RuleCacheKey(source, rule.getName());
 
         // Check if already executing
-        EObject existing = executingLazyRules.get(key);
+        EObject existing = getExecutingLazyTarget(source, rule.getName());
         if (existing != null) {
             return existing;
         }
@@ -706,15 +716,8 @@ public class TransformationContext {
 
         // Acquire lock
         ReentrantLock lock = resolutionCache.getLockFor(source, rule.getName());
-        boolean lockAcquired;
-        try {
-            lockAcquired = lock.tryLock(30, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return null;
-        }
-        if (!lockAcquired) {
-            return null;
+        if (!acquireRuleLock(lock, source, rule.getName())) {
+            return getUnfinishedTarget(source, rule.getName());
         }
 
         try {
@@ -1217,9 +1220,12 @@ public class TransformationContext {
      * @param guardMethod the guard method (used as cache key)
      * @param source      the source element
      * @param result      the guard evaluation result
+     * @return the result to use. The first stored result wins: a guard like "not created yet" gives false to a thread that
+     *         evaluates it while another thread, which got true, already runs the rule
      */
-    public void putGuardResult(Method guardMethod, EObject source, boolean result) {
-        guardResultCache.computeIfAbsent(guardMethod, k -> new ConcurrentHashMap<>()).put(source, result);
+    public boolean putGuardResult(Method guardMethod, EObject source, boolean result) {
+        Boolean first = guardResultCache.computeIfAbsent(guardMethod, k -> new ConcurrentHashMap<>()).putIfAbsent(source, result);
+        return first != null ? first : result;
     }
 
     /**
@@ -1462,7 +1468,11 @@ public class TransformationContext {
             // Track instance count per (source, ruleName, targetType) to avoid collisions
             String targetId = generateUniqueTargetId(source, rule, ruleName, targetType);
 
-            setElementIdInternal(instance, targetId);
+            // Other threads find the target from here on, so they must get the proxy: writes on the raw instance would
+            // bypass the queue, and reads would miss the values that are still pending in the proxy.
+            T published = wrapTarget((T) instance);
+            setElementIdInternal(instance, targetId, published);
+            rememberUnfinishedTarget(source, rule, published);
 
             // Track which rule created this element (for external read detection)
             if (rule != null) {
@@ -1482,12 +1492,12 @@ public class TransformationContext {
             if (rule != null && source != null && rule.isLazy()) {
                 // Use ordinal-based in-progress tracking (O(1) array lookup) when available
                 if (rule.hasOrdinal() && transformationRegistry != null) {
-                    resolutionCache.markInProgress(source, rule.getOrdinal(), instance,
+                    resolutionCache.markInProgress(source, rule.getOrdinal(), published,
                             transformationRegistry.getRuleCount());
                 }
                 // Also update the legacy map for backward compatibility during migration
                 RuleCacheKey key = new RuleCacheKey(source, rule.getName());
-                executingLazyRules.putIfAbsent(key, instance);
+                executingLazyRules.putIfAbsent(key, published);
             }
 
             // Check if current rule is @Detached - detached rules NEVER add to resource
@@ -1504,33 +1514,100 @@ public class TransformationContext {
             // Elements become part of the model when assigned to containment references
             // Use addToResource() explicitly for true root elements
 
-            // Wrap with deferred proxy if deferred writes mode is enabled
-            // The proxy intercepts setter and list operations, deferring them until commit
-            if (deferredWritesEnabled) {
-                T proxy = DeferredEObject.createProxy((T) instance, operationQueue);
-                // Track the proxy so we can clear pending state after commit
-                if (proxy instanceof DeferredEObject.ProxyMarker marker) {
-                    createdProxies.add(marker);
-                }
-                return proxy;
-            }
-
-            // Wrap with containment-deferring proxy if deferred containment mode is enabled,
-            // but only if the EClass actually has containment EReferences — attribute-only types
-            // have nothing to defer and don't need the proxy overhead.
-            if (deferredContainmentEnabled
-                    && hu.blackbelt.judo.zeta.transformation.core.deferred.ContainmentDeferringProxy
-                            .hasContainmentFeatures(instance.eClass())) {
-                return hu.blackbelt.judo.zeta.transformation.core.deferred.ContainmentDeferringProxy
-                        .createProxy((T) instance, this);
-            }
-
-            return (T) instance;
+            return published;
         } finally {
             if (TransformationMetrics.isEnabled()) {
                 TransformationMetrics.addCreateTargetNanos(System.nanoTime() - startNanos);
             }
         }
+    }
+
+    /**
+     * Wrap a new target with the proxy of the active deferral mode, if there is one.
+     */
+    @SuppressWarnings("unchecked")
+    private <T extends EObject> T wrapTarget(T instance) {
+        // Wrap with deferred proxy if deferred writes mode is enabled
+        // The proxy intercepts setter and list operations, deferring them until commit
+        if (deferredWritesEnabled) {
+            T proxy = DeferredEObject.createProxy(instance, operationQueue);
+            // Track the proxy so we can clear pending state after commit
+            if (proxy instanceof DeferredEObject.ProxyMarker marker) {
+                createdProxies.add(marker);
+            }
+            return proxy;
+        }
+
+        // Wrap with containment-deferring proxy if deferred containment mode is enabled,
+        // but only if the EClass actually has containment EReferences — attribute-only types
+        // have nothing to defer and don't need the proxy overhead.
+        if (deferredContainmentEnabled
+                && hu.blackbelt.judo.zeta.transformation.core.deferred.ContainmentDeferringProxy
+                        .hasContainmentFeatures(instance.eClass())) {
+            return hu.blackbelt.judo.zeta.transformation.core.deferred.ContainmentDeferringProxy
+                    .createProxy(instance, this);
+        }
+
+        return instance;
+    }
+
+    /**
+     * Remember the target a rule is working on, for a thread that cannot wait for the rule.
+     */
+    private void rememberUnfinishedTarget(EObject source, TransformRuleDescriptor rule, EObject target) {
+        if (source != null && rule != null && !resolutionCache.isSequentialMode()
+                && rule.getTargetType().isInstance(target)) {
+            unfinishedTargets.putIfAbsent(new RuleCacheKey(source, rule.getName()), target);
+        }
+    }
+
+    /**
+     * Get the target of a lazy rule without the rule lock. A target that another thread is still filling is not returned,
+     * the caller has to wait for the lock.
+     */
+    private EObject getExecutingLazyTarget(EObject source, String ruleName) {
+        EObject target = executingLazyRules.get(new RuleCacheKey(source, ruleName));
+        // The order matters: if the rule is not running after the target was read, then the target is complete
+        return target == null || resolutionCache.isRunningInOtherThread(source, ruleName) ? null : target;
+    }
+
+    /**
+     * Find a target by XMI ID without the rule lock. A target that another thread is still filling is not returned, the
+     * caller has to wait for the lock.
+     */
+    private <T extends EObject> T findFinishedByXmiId(String xmiId, Class<T> targetType, EObject source, String ruleName) {
+        T target = findByXmiId(xmiId, targetType);
+        return target == null || resolutionCache.isRunningInOtherThread(source, ruleName) ? null : target;
+    }
+
+    /**
+     * Wait for the lock of a rule.
+     *
+     * @return true if the lock is held, false if the rule runs in a thread that waits for this one. The caller must then
+     *         continue with {@link #getUnfinishedTarget}
+     */
+    private boolean acquireRuleLock(ReentrantLock lock, EObject source, String ruleName) {
+        ElementResolutionCache.LockResult result;
+        try {
+            result = resolutionCache.acquire(lock, () -> getUnfinishedTarget(source, ruleName) != null, RULE_LOCK_TIMEOUT_SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted while waiting for rule " + ruleName + " on " + source, e);
+        }
+        switch (result) {
+            case ACQUIRED:
+                return true;
+            case CYCLE:
+                LOG.debug("Rule {} on {} waits for this thread, continuing with its unfinished target", ruleName, source);
+                return false;
+            default:
+                throw new RuntimeException("Potential deadlock detected: timeout waiting for rule " + ruleName + " on "
+                        + source.eClass().getName() + ". This may indicate circular rule dependencies.");
+        }
+    }
+
+    private EObject getUnfinishedTarget(EObject source, String ruleName) {
+        return unfinishedTargets.get(new RuleCacheKey(source, ruleName));
     }
 
     /**
@@ -1709,7 +1786,7 @@ public class TransformationContext {
                     if (useStructuredIds) {
                         String structuredId = generateStructuredId(source, rule.getName());
                         long xmiIdStartNanos = TransformationMetrics.isEnabled() ? System.nanoTime() : 0;
-                        T existingByXmiId = findByXmiId(structuredId, targetType);
+                        T existingByXmiId = findFinishedByXmiId(structuredId, targetType, source, rule.getName());
                         if (TransformationMetrics.isEnabled()) {
                             TransformationMetrics.addFindByXmiIdNanos(System.nanoTime() - xmiIdStartNanos);
                         }
@@ -1760,7 +1837,7 @@ public class TransformationContext {
                     RuleCacheKey key = new RuleCacheKey(source, rule.getName());
 
                     // Fast path: check if already executed (from cache or concurrent execution)
-                    EObject existing = executingLazyRules.get(key);
+                    EObject existing = getExecutingLazyTarget(source, rule.getName());
                     if (existing != null) {
                         return (T) existing;
                     }
@@ -1775,18 +1852,8 @@ public class TransformationContext {
                     // Acquire per-rule lock for thread-safe execution
                     long lockStartNanos = TransformationMetrics.isEnabled() ? System.nanoTime() : 0;
                     ReentrantLock lock = resolutionCache.getLockFor(source, rule.getName());
-                    boolean lockAcquired;
-                    try {
-                        lockAcquired = lock.tryLock(30, java.util.concurrent.TimeUnit.SECONDS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new RuntimeException("Interrupted while waiting for lock on " + key, e);
-                    }
-                    if (!lockAcquired) {
-                        throw new RuntimeException(
-                            "Potential deadlock detected: timeout waiting for lock on equivalent(" +
-                            source.eClass().getName() + ", " + rule.getName() + "). " +
-                            "This may indicate circular rule dependencies.");
+                    if (!acquireRuleLock(lock, source, rule.getName())) {
+                        return (T) getUnfinishedTarget(source, rule.getName());
                     }
                     if (TransformationMetrics.isEnabled()) {
                         TransformationMetrics.addLockWaitNanos(System.nanoTime() - lockStartNanos);
@@ -1908,7 +1975,7 @@ public class TransformationContext {
                             if (useStructuredIds) {
                                 String structuredId = generateStructuredId(source, rule.getName());
                                 long xmiIdStartNanos = TransformationMetrics.isEnabled() ? System.nanoTime() : 0;
-                                T existingByXmiId = findByXmiId(structuredId, targetType);
+                                T existingByXmiId = findFinishedByXmiId(structuredId, targetType, source, rule.getName());
                                 if (TransformationMetrics.isEnabled()) {
                                     TransformationMetrics.addFindByXmiIdNanos(System.nanoTime() - xmiIdStartNanos);
                                 }
@@ -1927,7 +1994,7 @@ public class TransformationContext {
                             RuleCacheKey key = new RuleCacheKey(source, canonicalRuleName);
 
                             // Fast path: check if already executed (from cache or concurrent execution)
-                            EObject existing = executingLazyRules.get(key);
+                            EObject existing = getExecutingLazyTarget(source, canonicalRuleName);
                             if (existing != null) {
                                 return (T) existing;
                             }
@@ -1948,19 +2015,8 @@ public class TransformationContext {
                             // RuleB calls equivalent(A) from different threads)
                             long lockStartNanos = TransformationMetrics.isEnabled() ? System.nanoTime() : 0;
                             ReentrantLock lock = resolutionCache.getLockFor(source, canonicalRuleName);
-                            boolean lockAcquired;
-                            try {
-                                // 30 second timeout to detect deadlocks
-                                lockAcquired = lock.tryLock(30, java.util.concurrent.TimeUnit.SECONDS);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new RuntimeException("Interrupted while waiting for lock on " + key, e);
-                            }
-                            if (!lockAcquired) {
-                                throw new RuntimeException(
-                                    "Potential deadlock detected: timeout waiting for lock on equivalent(" +
-                                    source.eClass().getName() + ", " + rule.getName() + "). " +
-                                    "This may indicate circular rule dependencies.");
+                            if (!acquireRuleLock(lock, source, canonicalRuleName)) {
+                                return (T) getUnfinishedTarget(source, canonicalRuleName);
                             }
                             if (TransformationMetrics.isEnabled()) {
                                 TransformationMetrics.addLockWaitNanos(System.nanoTime() - lockStartNanos);
@@ -2198,7 +2254,7 @@ public class TransformationContext {
             // When structured IDs are enabled, try XMI ID-based lookup first (ETL semantics)
             if (useStructuredIds) {
                 String structuredId = generateStructuredId(source, ruleName);
-                T existingByXmiId = findByXmiId(structuredId, (Class<T>) rule.getTargetType());
+                T existingByXmiId = findFinishedByXmiId(structuredId, (Class<T>) rule.getTargetType(), source, ruleName);
                 if (existingByXmiId != null) {
                     // Found by XMI ID - cache it and return
                     resolutionCache.addMapping(source, ruleName, existingByXmiId, rule.isPrimary());
@@ -2215,7 +2271,7 @@ public class TransformationContext {
             RuleCacheKey key = new RuleCacheKey(source, ruleName);
 
             // Fast path: check if already executed
-            EObject existing = executingLazyRules.get(key);
+            EObject existing = getExecutingLazyTarget(source, ruleName);
             if (existing != null) {
                 return (T) existing;
             }
@@ -2230,18 +2286,8 @@ public class TransformationContext {
 
             // Acquire per-rule lock for thread-safe execution
             ReentrantLock lock = resolutionCache.getLockFor(source, ruleName);
-            boolean lockAcquired;
-            try {
-                lockAcquired = lock.tryLock(30, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException("Interrupted while waiting for lock on " + key, e);
-            }
-            if (!lockAcquired) {
-                throw new RuntimeException(
-                    "Potential deadlock detected: timeout waiting for lock on executeLazyRule(" +
-                    source.eClass().getName() + ", " + ruleName + "). " +
-                    "This may indicate circular rule dependencies.");
+            if (!acquireRuleLock(lock, source, ruleName)) {
+                return (T) getUnfinishedTarget(source, ruleName);
             }
             try {
                 // Double-check after acquiring lock (another thread may have completed)
@@ -2329,6 +2375,15 @@ public class TransformationContext {
             if (rule != null && rule.appliesTo(source)) {
                 String structuredId = generateStructuredId(source, ruleName);
                 T existingByXmiId = findByXmiId(structuredId, (Class<T>) rule.getTargetType());
+                if (existingByXmiId != null && resolutionCache.isRunningInOtherThread(source, ruleName)) {
+                    // The target exists, but another thread is still filling it
+                    ReentrantLock lock = resolutionCache.getLockFor(source, ruleName);
+                    if (!acquireRuleLock(lock, source, ruleName)) {
+                        return (T) getUnfinishedTarget(source, ruleName);
+                    }
+                    lock.unlock();
+                    return resolutionCache.getByRule(source, ruleName);
+                }
                 if (existingByXmiId != null) {
                     // Cache for future lookups
                     resolutionCache.addMapping(source, ruleName, existingByXmiId, rule.isPrimary());
@@ -2564,18 +2619,9 @@ public class TransformationContext {
                             if (original == null) {
                                 // Acquire per-rule lock for thread-safe execution
                             ReentrantLock lock = resolutionCache.getLockFor(source, ruleName);
-                            boolean lockAcquired;
-                            try {
-                                lockAcquired = lock.tryLock(30, java.util.concurrent.TimeUnit.SECONDS);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new RuntimeException("Interrupted while waiting for lock on " + key, e);
-                            }
-                            if (!lockAcquired) {
-                                throw new RuntimeException("Potential deadlock detected: timeout waiting for lock on equivalentDiscriminated");
-                            }
-
-                            try {
+                            if (!acquireRuleLock(lock, source, ruleName)) {
+                                original = (T) getUnfinishedTarget(source, ruleName);
+                            } else try {
                                 // Double-check after acquiring lock
                                 existing = resolutionCache.getByRule(source, ruleName);
                                 if (existing != null && targetType.isInstance(existing)) {
@@ -2927,19 +2973,20 @@ public class TransformationContext {
                 // e.g., page.getActions().add(clone)
 
                 // Cache discriminated result
-                resolutionCache.addDiscriminatedMapping(source, clone, ruleName, effectiveDiscriminator);
+                T published = wrapTarget(clone);
+                resolutionCache.addDiscriminatedMapping(source, published, ruleName, effectiveDiscriminator);
 
                 // Option B.1: Also store in discriminator-only cache when enabled
                 // This enables future lookups from different source objects to find this clone
                 if (useDiscriminatorOnlyCache) {
-                    discriminatorOnlyCache.put(discOnlyKey, clone);
+                    discriminatorOnlyCache.put(discOnlyKey, published);
                     if (LOG.isDebugEnabled()) {
                         LOG.debug("DISCRIMINATOR_ONLY cache STORE: {} discriminator={} clone={}",
                             ruleName, effectiveDiscriminator, System.identityHashCode(clone));
                     }
                 }
 
-                return clone;
+                return published;
             } finally {
                 lock.unlock();
             }
@@ -3063,25 +3110,15 @@ public class TransformationContext {
             RuleCacheKey key = new RuleCacheKey(source, parentRuleName);
 
             // Check if currently being executed by another thread
-            EObject existing = executingLazyRules.get(key);
+            EObject existing = getExecutingLazyTarget(source, parentRuleName);
             if (existing != null) {
                 return (T) existing;
             }
 
             // Acquire per-rule lock for thread-safe execution
             ReentrantLock lock = resolutionCache.getLockFor(source, parentRuleName);
-            boolean lockAcquired;
-            try {
-                lockAcquired = lock.tryLock(30, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException("Interrupted while waiting for lock on " + key, e);
-            }
-            if (!lockAcquired) {
-                throw new RuntimeException(
-                    "Potential deadlock detected: timeout waiting for lock on executeParentRule(" +
-                    source.eClass().getName() + ", " + parentRuleName + "). " +
-                    "This may indicate circular rule dependencies.");
+            if (!acquireRuleLock(lock, source, parentRuleName)) {
+                return (T) getUnfinishedTarget(source, parentRuleName);
             }
             try {
                 // Double-check after acquiring lock (another thread may have completed)
@@ -3966,6 +4003,7 @@ public class TransformationContext {
      */
     void clearExecutingLazyRules() {
         executingLazyRules.clear();
+        unfinishedTargets.clear();
         ruleLocks.clear();
         discriminatedLocks.clear();
         originalTracker.clear();
@@ -4498,6 +4536,10 @@ public class TransformationContext {
      * @param id the XMI ID to set
      */
     private void setElementIdInternal(EObject element, String id) {
+        setElementIdInternal(element, id, element);
+    }
+
+    private void setElementIdInternal(EObject element, String id, EObject published) {
         // Set "id" structural feature if available
         EStructuralFeature idFeature = element.eClass().getEStructuralFeature("id");
         if (idFeature != null && idFeature.isChangeable()) {
@@ -4515,7 +4557,7 @@ public class TransformationContext {
         // COLLISION DETECTION: Check if this ID is already assigned to a DIFFERENT element
         // This is a critical diagnostic for type mismatch bugs where two elements get the same ID
         EObject existingElement = pendingXmiIdIndex.get(id);
-        if (existingElement != null && existingElement != element) {
+        if (existingElement != null && DeferredEObject.unwrap(existingElement) != DeferredEObject.unwrap(element)) {
             // ID COLLISION DETECTED - This is the root cause of type mismatch bugs!
             String existingType = existingElement.eClass().getName();
             String newType = element.eClass().getName();
@@ -4533,7 +4575,7 @@ public class TransformationContext {
         // Always store in pendingXmiIds for later retrieval/application
         // Also update reverse index for O(1) lookup by XMI ID
         pendingXmiIds.put(element, id);
-        pendingXmiIdIndex.put(id, element);
+        pendingXmiIdIndex.put(id, published);
 
         // If element is already in a resource, apply the ID now
         Resource resource = element.eResource();
@@ -4580,6 +4622,28 @@ public class TransformationContext {
     public void enableDeferredWrites() {
         this.deferredWritesEnabled = true;
         this.operationQueue.enableDeferredMode();
+        wrapExistingTargets();
+    }
+
+    /**
+     * Wrap the targets created before the deferred mode, for example a root model created by the transformation itself.
+     * Rules would get the real objects otherwise, and write to them from several threads.
+     */
+    private void wrapExistingTargets() {
+        Map<EObject, EObject> proxies = new IdentityHashMap<>();
+        replaceTargets(target -> proxies.computeIfAbsent(target, this::wrapTarget));
+        attributes.replaceAll((key, value) -> value.map(v -> v instanceof EObject && proxies.containsKey(v) ? proxies.get(v) : v));
+    }
+
+    /**
+     * Replace the target in every place where a rule can find it.
+     */
+    private int replaceTargets(UnaryOperator<EObject> replacement) {
+        return resolutionCache.replaceTargets(replacement)
+                + ElementResolutionCache.replaceValues(executingLazyRules, replacement)
+                + ElementResolutionCache.replaceValues(unfinishedTargets, replacement)
+                + ElementResolutionCache.replaceValues(discriminatorOnlyCache, replacement)
+                + ElementResolutionCache.replaceValues(pendingXmiIdIndex, replacement);
     }
 
     /**
@@ -4810,7 +4874,8 @@ public class TransformationContext {
         // Phase 1: Unwrap all proxies in the resolution cache
         // This is critical because equivalent() returns cached values, and if those
         // are proxies, they could end up in containment references after transformation
-        unwrappedCount += resolutionCache.unwrapAllProxies();
+        unwrappedCount += replaceTargets(DeferredEObject::unwrap);
+        attributes.replaceAll((key, value) -> value.map(DeferredEObject::unwrap));
 
         // Phase 2: Unwrap proxies in the target resource
         if (!targetResourceSet.getResources().isEmpty()) {

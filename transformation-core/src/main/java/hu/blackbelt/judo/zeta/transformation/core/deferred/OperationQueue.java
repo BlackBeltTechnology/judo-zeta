@@ -20,6 +20,11 @@ package hu.blackbelt.judo.zeta.transformation.core.deferred;
  * #L%
  */
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.EReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -73,6 +78,53 @@ public class OperationQueue {
      * When false, operations are applied immediately.
      */
     private volatile boolean deferredMode = false;
+
+    // One proxy for each real object, so that a read never gives a real object that has a proxy
+    private final Map<EObject, EObject> proxies = new ConcurrentHashMap<>();
+
+    // Containers of the queued containment changes, by real child
+    private final Map<EObject, PendingContainer> pendingContainers = new ConcurrentHashMap<>();
+
+    /** The parent is null for a child that was removed. */
+    private record PendingContainer(EObject parent, EReference containment) { }
+
+    EObject proxyFor(EObject delegate, Function<EObject, EObject> factory) {
+        return proxies.computeIfAbsent(delegate, factory);
+    }
+
+    /**
+     * Get the proxy of a real object, or the object itself if it has none.
+     */
+    @SuppressWarnings("unchecked")
+    <T> T toProxy(T object) {
+        EObject proxy = object instanceof EObject ? proxies.get(object) : null;
+        return proxy != null ? (T) proxy : object;
+    }
+
+    void setPendingContainer(Object child, EObject parent, EReference containment) {
+        if (deferredMode && child instanceof EObject) {
+            pendingContainers.put((EObject) child, new PendingContainer(parent, containment));
+        }
+    }
+
+    /**
+     * Get the container the element will have after the commit.
+     */
+    EObject containerOf(EObject delegate) {
+        PendingContainer pending = pendingContainers.get(delegate);
+        return pending != null ? pending.parent() : toProxy(delegate.eContainer());
+    }
+
+    /**
+     * Get the value of a container reference, for example {@code EClassifier.getEPackage()}, as it will be after the commit.
+     */
+    EObject containerOf(EObject delegate, EReference container) {
+        PendingContainer pending = pendingContainers.get(delegate);
+        if (pending != null) {
+            return pending.containment() == container.getEOpposite() ? pending.parent() : null;
+        }
+        return toProxy((EObject) delegate.eGet(container));
+    }
 
     /**
      * Enable deferred mode where operations are queued instead of applied.
@@ -152,6 +204,9 @@ public class OperationQueue {
             return 0;
         }
 
+        // The real objects know their container again after this
+        pendingContainers.clear();
+
         // Collect all operations
         List<EMFOperation> toApply = new ArrayList<>();
         EMFOperation op;
@@ -193,13 +248,15 @@ public class OperationQueue {
      */
     public void clear() {
         operations.clear();
+        pendingContainers.clear();
+        proxies.clear();
     }
 
     /**
      * Reset the queue and sequence counter.
      */
     public void reset() {
-        operations.clear();
+        clear();
         sequenceCounter.set(0);
         deferredMode = false;
     }

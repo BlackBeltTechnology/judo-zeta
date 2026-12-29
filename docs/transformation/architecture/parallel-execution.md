@@ -140,19 +140,16 @@ Per-Key Locks:
 
 **Key insight**: Rule bodies can call `equivalent()` which acquires another lock (nested locking). With lock striping, different `(source, rule)` pairs can hash to the same stripe, causing cross-thread deadlocks. Per-key locks guarantee each pair has its own lock, eliminating collision-based deadlocks.
 
-### Timeout-Based Deadlock Detection
+### Waiting for a Rule in Another Thread
 
-All lock acquisitions use `tryLock()` with a 30-second timeout to detect circular dependencies:
+`createTarget()` registers the new target before the rule has set anything on it. A lookup that finds such a target must not
+return it to another thread, because the caller would read `null` from it. The lookup waits for the lock of the rule instead.
 
-```java
-boolean lockAcquired = lock.tryLock(30, TimeUnit.SECONDS);
-if (!lockAcquired) {
-    throw new RuntimeException(
-        "Potential deadlock detected: timeout waiting for lock on " +
-        "equivalent(" + source.eClass().getName() + ", " + ruleName + "). " +
-        "This may indicate circular rule dependencies.");
-}
-```
+Two rules in different threads can need each other's target. Each thread then holds the lock the other one waits for. The
+cache detects this cycle, and the lookup returns the unfinished target, as a recursive call in a single thread does.
+
+If a lock is not free within 30 seconds and there is no cycle, the transformation fails with a "Potential deadlock detected"
+error.
 
 ### Guard Rejection Caching
 ```java
@@ -160,6 +157,9 @@ if (!lockAcquired) {
 rejectedKeys.add(new CacheKey(source, ruleName));
 // Subsequent calls return null without re-evaluating guard
 ```
+
+The first result of a guard is used by every thread. A guard like "skip if it already exists" would otherwise give `false`
+to a thread that evaluates it a little later, when the rule has already created the element.
 
 ## Deferred Writes for EMF Thread-Safety
 
@@ -301,14 +301,14 @@ try {
 
 ## Deterministic Results
 
-Parallel execution produces **identical results** to sequential:
+Parallel execution produces the same elements as sequential, but in a different order:
 
 | Aspect | Guaranteed |
 |--------|------------|
 | Same target elements created | ✅ |
 | Same element properties | ✅ |
 | Same relationships | ✅ |
-| Same element order in Resource | ✅ (via sequence numbers) |
+| Same element order | ❌ Follows thread timing, see JNG-6432 |
 | Same XMI IDs | ✅ (via structured ID generation) |
 
 ## Executor Reuse
@@ -348,6 +348,9 @@ Each `transform()` call resets:
 | 50,000 | 5000ms | 1400ms | 3.6x |
 
 *Typical values on 8-core CPU with work-stealing thread pool*
+
+Measure your own transformation before you turn parallel mode on. JSL to PSM is not faster in parallel: with 79,000 source
+elements on 16 cores it takes 1.33 to 1.43 s in parallel and 1.41 to 1.43 s sequentially.
 
 ---
 

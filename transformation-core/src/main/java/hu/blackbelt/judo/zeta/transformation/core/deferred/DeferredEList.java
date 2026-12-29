@@ -22,6 +22,7 @@ package hu.blackbelt.judo.zeta.transformation.core.deferred;
 
 import org.eclipse.emf.common.util.EList;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.EReference;
 import org.eclipse.emf.ecore.EStructuralFeature;
 
 import java.util.*;
@@ -54,6 +55,9 @@ public class DeferredEList<E> implements EList<E> {
 
     private final EList<E> delegate;
     private final EObject container;
+    private final EObject owner;
+    /** The list feature if it contains its elements, otherwise null. */
+    private final EReference containment;
     private final EStructuralFeature feature;
     private final OperationQueue queue;
 
@@ -81,6 +85,15 @@ public class DeferredEList<E> implements EList<E> {
      * @param queue the operation queue
      */
     public DeferredEList(EList<E> delegate, EObject container, EStructuralFeature feature, OperationQueue queue) {
+        this(delegate, container, container, feature, queue);
+    }
+
+    /**
+     * @param owner the object that rules see as the owner of the list, the proxy of the container
+     */
+    DeferredEList(EList<E> delegate, EObject container, EObject owner, EStructuralFeature feature, OperationQueue queue) {
+        this.owner = owner;
+        this.containment = feature instanceof EReference reference && reference.isContainment() ? reference : null;
         this.delegate = delegate;
         this.container = container;
         this.feature = feature;
@@ -92,7 +105,8 @@ public class DeferredEList<E> implements EList<E> {
     @Override
     public boolean add(E element) {
         E unwrapped = unwrap(element);
-        pendingAdditions.add(unwrapped);
+        pendingAdditions.add(element);
+        trackContainer(unwrapped, owner);
         queue.add(new EMFOperation.AddToListOp(
                 container, feature, unwrapped, -1, queue.nextSequence()
         ));
@@ -102,7 +116,8 @@ public class DeferredEList<E> implements EList<E> {
     @Override
     public void add(int index, E element) {
         E unwrapped = unwrap(element);
-        pendingAdditions.add(unwrapped);
+        pendingAdditions.add(element);
+        trackContainer(unwrapped, owner);
         queue.add(new EMFOperation.AddToListOp(
                 container, feature, unwrapped, index, queue.nextSequence()
         ));
@@ -114,7 +129,8 @@ public class DeferredEList<E> implements EList<E> {
             return false;
         }
         Collection<E> unwrapped = unwrapCollection(collection);
-        pendingAdditions.addAll(unwrapped);
+        pendingAdditions.addAll(collection);
+        unwrapped.forEach(element -> trackContainer(element, owner));
         queue.add(new EMFOperation.AddAllToListOp(
                 container, feature, unwrapped, -1, queue.nextSequence()
         ));
@@ -127,7 +143,8 @@ public class DeferredEList<E> implements EList<E> {
             return false;
         }
         Collection<E> unwrapped = unwrapCollection(collection);
-        pendingAdditions.addAll(unwrapped);
+        pendingAdditions.addAll(collection);
+        unwrapped.forEach(element -> trackContainer(element, owner));
         queue.add(new EMFOperation.AddAllToListOp(
                 container, feature, unwrapped, index, queue.nextSequence()
         ));
@@ -137,8 +154,9 @@ public class DeferredEList<E> implements EList<E> {
     @Override
     public boolean remove(Object element) {
         Object unwrapped = unwrap(element);
-        pendingAdditions.remove(unwrapped);
+        pendingAdditions.removeIf(pending -> unwrap(pending).equals(unwrapped));
         pendingRemovals.add(unwrapped);
+        trackContainer(unwrapped, null);
         queue.add(new EMFOperation.RemoveFromListOp(
                 container, feature, unwrapped, queue.nextSequence()
         ));
@@ -151,6 +169,7 @@ public class DeferredEList<E> implements EList<E> {
         E element = get(index);
         Object unwrapped = unwrap(element);
         pendingRemovals.add(unwrapped);
+        trackContainer(unwrapped, null);
         queue.add(new EMFOperation.RemoveFromListOp(
                 container, feature, unwrapped, queue.nextSequence()
         ));
@@ -163,8 +182,9 @@ public class DeferredEList<E> implements EList<E> {
             return false;
         }
         Collection<Object> unwrapped = unwrapObjectCollection(collection);
-        pendingAdditions.removeAll(unwrapped);
+        pendingAdditions.removeIf(pending -> unwrapped.contains(unwrap(pending)));
         pendingRemovals.addAll(unwrapped);
+        unwrapped.forEach(element -> trackContainer(element, null));
         queue.add(new EMFOperation.RemoveAllFromListOp(
                 container, feature, unwrapped, queue.nextSequence()
         ));
@@ -173,6 +193,7 @@ public class DeferredEList<E> implements EList<E> {
 
     @Override
     public void clear() {
+        getCombinedView().forEach(element -> trackContainer(unwrap(element), null));
         pendingAdditions.clear();
         // Mark all current elements as removed
         pendingRemovals.addAll(delegate);
@@ -228,7 +249,7 @@ public class DeferredEList<E> implements EList<E> {
         if (pendingRemovals.contains(unwrapped)) {
             return false;
         }
-        return pendingAdditions.contains(unwrapped) || delegate.contains(unwrapped);
+        return indexOf(unwrapped) >= 0;
     }
 
     @Override
@@ -248,12 +269,12 @@ public class DeferredEList<E> implements EList<E> {
 
     @Override
     public int indexOf(Object element) {
-        return getCombinedView().indexOf(unwrap(element));
+        return new ArrayList<Object>(unwrapObjectCollection(getCombinedView())).indexOf(unwrap(element));
     }
 
     @Override
     public int lastIndexOf(Object element) {
-        return getCombinedView().lastIndexOf(unwrap(element));
+        return new ArrayList<Object>(unwrapObjectCollection(getCombinedView())).lastIndexOf(unwrap(element));
     }
 
     @Override
@@ -319,6 +340,12 @@ public class DeferredEList<E> implements EList<E> {
 
     // ==================== Helper Methods ====================
 
+    private void trackContainer(Object child, EObject parent) {
+        if (containment != null) {
+            queue.setPendingContainer(child, parent, containment);
+        }
+    }
+
     /**
      * Get a combined view of the delegate list plus pending additions,
      * minus pending removals.
@@ -335,7 +362,7 @@ public class DeferredEList<E> implements EList<E> {
         // Add delegate elements (excluding pending removals)
         for (E element : delegate) {
             if (!pendingRemovals.contains(element)) {
-                combined.add(element);
+                combined.add(queue.toProxy(element));
             }
         }
 
