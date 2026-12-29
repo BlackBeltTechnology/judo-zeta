@@ -924,7 +924,12 @@ public class TransformationExecutor {
                             return null;
                         }
                         long startNanos = TransformationMetrics.isEnabled() ? System.nanoTime() : 0;
-                        EObject result = rule.execute(source, context);
+                        EObject result;
+                        try {
+                            result = rule.execute(source, context);
+                        } finally {
+                            context.forgetUnfinishedTarget(source, ruleName);
+                        }
                         if (TransformationMetrics.isEnabled()) {
                             TransformationMetrics.recordGreedyRuleExecution(ruleName, System.nanoTime() - startNanos);
                             if (result != null) {

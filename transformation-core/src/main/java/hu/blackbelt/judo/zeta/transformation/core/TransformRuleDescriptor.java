@@ -759,9 +759,8 @@ public class TransformRuleDescriptor {
             return getFunction().transform(source, context);
         }
 
-        // Set structured XMI ID on the pre-created target
-        // This is needed because createTargetDirectly() bypasses createTarget() ID generation
-        context.setStructuredIdOnTarget(target, source, name);
+        // createTargetDirectly() bypasses createTarget(): set the structured XMI ID and wrap the target for the parallel mode
+        target = context.publishInheritedTarget(target, source, this);
 
         try {
             // Set pre-created target and enable inheritance mode for entire chain
@@ -809,8 +808,12 @@ public class TransformRuleDescriptor {
                     // Execute parent - this handles recursive @Extends
                     // If parent also has @Extends, executeWithInheritance detects we're in chain
                     // and recursively executes the grandparent first
-                    return parentRule.execute(source, context);
-                }, parentRule.isPrimary());
+                    try {
+                        return parentRule.execute(source, context);
+                    } finally {
+                        context.forgetUnfinishedTarget(source, parentRuleName);
+                    }
+                }, parentRule.isPrimary(), lock -> context.acquireRuleLock(lock, source, parentRuleName));
             }
         }
     }

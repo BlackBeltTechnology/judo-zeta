@@ -103,6 +103,9 @@ public class DeferredEObject implements InvocationHandler {
             "eAllContents", "eIsProxy", "eAdapters"
     );
 
+    /** Marks a feature that was set to null or unset, because the map of pending values cannot store null. */
+    private enum PendingState { NULL, UNSET }
+
     private final EObject delegate;
     private final OperationQueue queue;
     private final ConcurrentHashMap<EStructuralFeature, Object> pendingValues = new ConcurrentHashMap<>();
@@ -253,7 +256,7 @@ public class DeferredEObject implements InvocationHandler {
         // Handle eUnset
         if ("eUnset".equals(methodName) && args != null && args.length == 1) {
             EStructuralFeature feature = (EStructuralFeature) args[0];
-            handleUnset(feature);
+            handleUnset(proxy, feature);
             return null;
         }
 
@@ -308,29 +311,26 @@ public class DeferredEObject implements InvocationHandler {
     /**
      * Remember the new container when a reference changes it, from the parent side or from the child side.
      */
-    private void trackContainer(Object proxy, EStructuralFeature feature, Object value) {
+    private void trackContainer(Object proxy, EStructuralFeature feature, Object value, long sequence) {
         if (feature instanceof EReference reference) {
             if (reference.isContainment()) {
                 Object previous = pendingValues.containsKey(feature) ? pendingValues.get(feature) : readDelegate(feature);
-                if (previous != null) {
-                    queue.setPendingContainer(unwrap(previous), null, reference);
+                if (previous instanceof EObject child && queue.isContained(unwrap(child), (EObject) proxy, reference)) {
+                    queue.setPendingContainer(unwrap(child), null, reference, sequence);
                 }
-                queue.setPendingContainer(unwrap(value), (EObject) proxy, reference);
+                queue.setPendingContainer(unwrap(value), (EObject) proxy, reference, sequence);
             } else if (reference.isContainer()) {
-                queue.setPendingContainer(delegate, queue.toProxy((EObject) value), reference.getEOpposite());
+                queue.setPendingContainer(delegate, queue.toProxy((EObject) value), reference.getEOpposite(), sequence);
             }
         }
     }
 
-    private void handleSet(Object proxy, EStructuralFeature feature, Object value) {
-        trackContainer(proxy, feature, value);
+    private synchronized void handleSet(Object proxy, EStructuralFeature feature, Object value) {
+        long sequence = queue.nextSequence();
+        trackContainer(proxy, feature, value, sequence);
 
         // Store pending value (may be proxy) for read-after-write consistency
-        if (value != null) {
-            pendingValues.put(feature, value);
-        } else {
-            pendingValues.remove(feature);
-        }
+        pendingValues.put(feature, value != null ? value : PendingState.NULL);
 
         // Queue the operation with UNWRAPPED values
         // EMF's inverse handling (eInverseAdd) requires real EObject instances,
@@ -338,21 +338,21 @@ public class DeferredEObject implements InvocationHandler {
         if (feature instanceof EReference) {
             EObject refValue = (EObject) value;
             EObject realRefValue = unwrap(refValue);  // Unwrap before queueing
-            queue.add(new EMFOperation.SetReferenceOp(
-                    delegate, feature, realRefValue, queue.nextSequence()
-            ));
+            queue.add(new EMFOperation.SetReferenceOp(delegate, feature, realRefValue, sequence));
         } else {
-            queue.add(new EMFOperation.SetAttributeOp(
-                    delegate, feature, value, queue.nextSequence()
-            ));
+            queue.add(new EMFOperation.SetAttributeOp(delegate, feature, value, sequence));
         }
     }
 
-    private void handleUnset(EStructuralFeature feature) {
-        pendingValues.remove(feature);
-        queue.add(new EMFOperation.UnsetFeatureOp(
-                delegate, feature, queue.nextSequence()
-        ));
+    private synchronized void handleUnset(Object proxy, EStructuralFeature feature) {
+        if (feature.isMany() && !(readDelegate(feature) instanceof EMap)) {
+            getWrappedList(proxy, feature).clear();
+            return;
+        }
+        long sequence = queue.nextSequence();
+        trackContainer(proxy, feature, null, sequence);
+        pendingValues.put(feature, PendingState.UNSET);
+        queue.add(new EMFOperation.UnsetFeatureOp(delegate, feature, sequence));
     }
 
     private Object handleGet(Object proxy, EStructuralFeature feature) {
@@ -362,7 +362,13 @@ public class DeferredEObject implements InvocationHandler {
 
         // Check pending values first (read-after-write consistency)
         Object pending = pendingValues.get(feature);
-        if (pending != null) {
+        if (pending == PendingState.NULL) {
+            return null;
+        }
+        if (pending == PendingState.UNSET && !feature.isMany()) {
+            return feature.getDefaultValue();
+        }
+        if (pending != null && pending != PendingState.UNSET) {
             return pending;
         }
 
@@ -390,9 +396,14 @@ public class DeferredEObject implements InvocationHandler {
         for (var entry : pendingValues.entrySet()) {
             EStructuralFeature feature = entry.getKey();
             Object value = entry.getValue();
-            // Apply to delegate - unwrap if value is also a proxy
-            Object realValue = unwrap(value);
-            delegate.eSet(feature, realValue);
+            synchronized (delegate) {
+                if (value == PendingState.UNSET) {
+                    delegate.eUnset(feature);
+                } else {
+                    // Apply to delegate - unwrap if value is also a proxy
+                    delegate.eSet(feature, value == PendingState.NULL ? null : unwrap(value));
+                }
+            }
         }
         // Don't clear pendingValues - they're still needed for read-after-write consistency
         // and will be replayed via OperationQueue anyway

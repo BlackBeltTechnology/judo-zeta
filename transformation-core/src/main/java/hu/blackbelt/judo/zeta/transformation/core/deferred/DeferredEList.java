@@ -26,26 +26,23 @@ import org.eclipse.emf.ecore.EReference;
 import org.eclipse.emf.ecore.EStructuralFeature;
 
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Wrapper for EMF EList that defers modifications until commit.
  *
- * <p>Write operations (add, remove, set, clear) are recorded as operations
- * in the queue instead of being applied directly. Read operations return
- * a combined view of the original list plus pending additions.</p>
- *
- * <h3>Thread Safety:</h3>
- * <p>This class is thread-safe for concurrent add operations. The pending
- * additions list uses CopyOnWriteArrayList for safe concurrent access.</p>
- *
- * <h3>Read Consistency:</h3>
- * <p>Reads include pending additions so that code like this works:</p>
+ * <p>Every write is recorded as an operation in the queue and is done on a view of the list at the same time. Reads use the
+ * view, so they give the state the real list will have after the commit:</p>
  * <pre>{@code
  * table.getColumns().add(column);
  * boolean contains = table.getColumns().contains(column);  // true
  * }</pre>
+ *
+ * <p>Elements are read as proxies, so their own pending values are visible too. The queued operations always get the real
+ * objects.</p>
+ *
+ * <h3>Thread Safety:</h3>
+ * <p>All operations are synchronized on this list, and the sequence of an operation is taken under the same lock. The view
+ * therefore changes in the same order as the commit will change the real list. Iterators work on a snapshot.</p>
  *
  * @param <E> the element type
  * @see EMFOperation
@@ -61,20 +58,8 @@ public class DeferredEList<E> implements EList<E> {
     private final EStructuralFeature feature;
     private final OperationQueue queue;
 
-    /**
-     * Pending additions that haven't been committed yet.
-     * Used for read-after-write consistency.
-     *
-     * <p>Uses synchronized list instead of CopyOnWriteArrayList because writes
-     * are frequent during parallel transformation. CopyOnWriteArrayList has O(N^2)
-     * performance for N additions, which kills performance.</p>
-     */
-    private final List<E> pendingAdditions = Collections.synchronizedList(new ArrayList<>());
-
-    /**
-     * Pending removals (by identity) for consistent reads.
-     */
-    private final Set<Object> pendingRemovals = ConcurrentHashMap.newKeySet();
+    /** The list as it will be after the commit, null while there is no pending write. */
+    private List<E> view;
 
     /**
      * Create a deferred EList wrapper.
@@ -103,153 +88,185 @@ public class DeferredEList<E> implements EList<E> {
     // ==================== Write Operations (Deferred) ====================
 
     @Override
-    public boolean add(E element) {
+    public synchronized boolean add(E element) {
+        return insert(-1, element);
+    }
+
+    @Override
+    public synchronized void add(int index, E element) {
+        insert(index, element);
+    }
+
+    private boolean insert(int index, E element) {
         E unwrapped = unwrap(element);
-        pendingAdditions.add(element);
-        trackContainer(unwrapped, owner);
-        queue.add(new EMFOperation.AddToListOp(
-                container, feature, unwrapped, -1, queue.nextSequence()
-        ));
+        if (isContained(unwrapped)) {
+            return false;
+        }
+        long sequence = queue.nextSequence();
+        if (queue.isDeferredMode()) {
+            if (index < 0) {
+                append(element);
+            } else {
+                List<E> pending = pendingView();
+                pending.add(Math.min(index, pending.size()), element);
+            }
+            trackContainer(unwrapped, owner, sequence);
+        }
+        queue.add(new EMFOperation.AddToListOp(container, feature, unwrapped, index, sequence));
         return true;
     }
 
     @Override
-    public void add(int index, E element) {
-        E unwrapped = unwrap(element);
-        pendingAdditions.add(element);
-        trackContainer(unwrapped, owner);
-        queue.add(new EMFOperation.AddToListOp(
-                container, feature, unwrapped, index, queue.nextSequence()
-        ));
+    public synchronized boolean addAll(Collection<? extends E> collection) {
+        return insertAll(-1, collection);
     }
 
     @Override
-    public boolean addAll(Collection<? extends E> collection) {
+    public synchronized boolean addAll(int index, Collection<? extends E> collection) {
+        return insertAll(index, collection);
+    }
+
+    private boolean insertAll(int index, Collection<? extends E> collection) {
         if (collection == null || collection.isEmpty()) {
             return false;
         }
-        Collection<E> unwrapped = unwrapCollection(collection);
-        pendingAdditions.addAll(collection);
-        unwrapped.forEach(element -> trackContainer(element, owner));
-        queue.add(new EMFOperation.AddAllToListOp(
-                container, feature, unwrapped, -1, queue.nextSequence()
-        ));
-        return true;
-    }
-
-    @Override
-    public boolean addAll(int index, Collection<? extends E> collection) {
-        if (collection == null || collection.isEmpty()) {
+        List<E> added = new ArrayList<>(collection.size());
+        for (E element : collection) {
+            if (!isContained(unwrap(element))) {
+                added.add(element);
+            }
+        }
+        if (added.isEmpty()) {
             return false;
         }
-        Collection<E> unwrapped = unwrapCollection(collection);
-        pendingAdditions.addAll(collection);
-        unwrapped.forEach(element -> trackContainer(element, owner));
-        queue.add(new EMFOperation.AddAllToListOp(
-                container, feature, unwrapped, index, queue.nextSequence()
-        ));
+        long sequence = queue.nextSequence();
+        if (queue.isDeferredMode()) {
+            List<E> pending = pendingView();
+            pending.addAll(index < 0 || index > pending.size() ? pending.size() : index, added);
+            added.forEach(element -> trackContainer(unwrap(element), owner, sequence));
+        }
+        queue.add(new EMFOperation.AddAllToListOp(container, feature, unwrapAll(added), index, sequence));
         return true;
     }
 
     @Override
-    public boolean remove(Object element) {
-        Object unwrapped = unwrap(element);
-        pendingAdditions.removeIf(pending -> unwrap(pending).equals(unwrapped));
-        pendingRemovals.add(unwrapped);
-        trackContainer(unwrapped, null);
-        queue.add(new EMFOperation.RemoveFromListOp(
-                container, feature, unwrapped, queue.nextSequence()
-        ));
+    public synchronized boolean remove(Object element) {
+        int index = indexOf(element);
+        if (index < 0) {
+            return false;
+        }
+        remove(index);
         return true;
     }
 
     @Override
-    public E remove(int index) {
-        // Get the element to return
+    public synchronized E remove(int index) {
         E element = get(index);
-        Object unwrapped = unwrap(element);
-        pendingRemovals.add(unwrapped);
-        trackContainer(unwrapped, null);
-        queue.add(new EMFOperation.RemoveFromListOp(
-                container, feature, unwrapped, queue.nextSequence()
-        ));
+        E unwrapped = unwrap(element);
+        long sequence = queue.nextSequence();
+        if (queue.isDeferredMode()) {
+            pendingView().remove(index);
+            trackContainer(unwrapped, null, sequence);
+        }
+        queue.add(new EMFOperation.RemoveFromListOp(container, feature, unwrapped, sequence));
         return element;
     }
 
     @Override
-    public boolean removeAll(Collection<?> collection) {
+    public synchronized boolean removeAll(Collection<?> collection) {
         if (collection == null || collection.isEmpty()) {
             return false;
         }
-        Collection<Object> unwrapped = unwrapObjectCollection(collection);
-        pendingAdditions.removeIf(pending -> unwrapped.contains(unwrap(pending)));
-        pendingRemovals.addAll(unwrapped);
-        unwrapped.forEach(element -> trackContainer(element, null));
-        queue.add(new EMFOperation.RemoveAllFromListOp(
-                container, feature, unwrapped, queue.nextSequence()
-        ));
+        return removeMatching(element -> containsEither(collection, element));
+    }
+
+    @Override
+    public synchronized boolean retainAll(Collection<?> collection) {
+        return removeMatching(element -> !containsEither(collection, element));
+    }
+
+    private boolean removeMatching(java.util.function.Predicate<E> condition) {
+        List<E> removed = new ArrayList<>(snapshot());
+        removed.removeIf(condition.negate());
+        if (removed.isEmpty()) {
+            return false;
+        }
+        long sequence = queue.nextSequence();
+        if (queue.isDeferredMode()) {
+            pendingView().removeIf(condition);
+            removed.forEach(element -> trackContainer(unwrap(element), null, sequence));
+        }
+        queue.add(new EMFOperation.RemoveAllFromListOp(container, feature, unwrapAll(removed), sequence));
         return true;
     }
 
-    @Override
-    public void clear() {
-        getCombinedView().forEach(element -> trackContainer(unwrap(element), null));
-        pendingAdditions.clear();
-        // Mark all current elements as removed
-        pendingRemovals.addAll(delegate);
-        queue.add(new EMFOperation.ClearListOp(
-                container, feature, queue.nextSequence()
-        ));
+    /** The collection of the caller can hold proxies or real objects, and it can compare them by identity. */
+    private boolean containsEither(Collection<?> collection, E element) {
+        return collection.contains(element) || collection.contains(unwrap(element));
     }
 
     @Override
-    public E set(int index, E element) {
+    public synchronized void clear() {
+        long sequence = queue.nextSequence();
+        if (queue.isDeferredMode()) {
+            List<E> pending = pendingView();
+            pending.forEach(element -> trackContainer(unwrap(element), null, sequence));
+            pending.clear();
+        }
+        queue.add(new EMFOperation.ClearListOp(container, feature, sequence));
+    }
+
+    @Override
+    public synchronized E set(int index, E element) {
         E old = get(index);
         E unwrapped = unwrap(element);
-        queue.add(new EMFOperation.SetListElementOp(
-                container, feature, index, unwrapped, queue.nextSequence()
-        ));
+        long sequence = queue.nextSequence();
+        if (queue.isDeferredMode()) {
+            pendingView().set(index, element);
+            if (unwrap(old) != unwrapped) {
+                trackContainer(unwrap(old), null, sequence);
+                trackContainer(unwrapped, owner, sequence);
+            }
+        }
+        queue.add(new EMFOperation.SetListElementOp(container, feature, index, unwrapped, sequence));
         return old;
     }
 
     @Override
-    public void move(int newPosition, E element) {
+    public synchronized void move(int newPosition, E element) {
         int oldPosition = indexOf(element);
         if (oldPosition >= 0) {
-            queue.add(new EMFOperation.MoveListElementOp(
-                    container, feature, newPosition, oldPosition, queue.nextSequence()
-            ));
+            move(newPosition, oldPosition);
         }
     }
 
     @Override
-    public E move(int newPosition, int oldPosition) {
+    public synchronized E move(int newPosition, int oldPosition) {
         E element = get(oldPosition);
-        queue.add(new EMFOperation.MoveListElementOp(
-                container, feature, newPosition, oldPosition, queue.nextSequence()
-        ));
+        long sequence = queue.nextSequence();
+        if (queue.isDeferredMode()) {
+            List<E> pending = pendingView();
+            pending.add(newPosition, pending.remove(oldPosition));
+        }
+        queue.add(new EMFOperation.MoveListElementOp(container, feature, newPosition, oldPosition, sequence));
         return element;
     }
 
-    // ==================== Read Operations (Combined View) ====================
+    // ==================== Read Operations ====================
 
     @Override
     public int size() {
-        return getCombinedView().size();
+        return snapshot().size();
     }
 
     @Override
     public boolean isEmpty() {
-        return getCombinedView().isEmpty();
+        return snapshot().isEmpty();
     }
 
     @Override
     public boolean contains(Object element) {
-        Object unwrapped = unwrap(element);
-        if (pendingRemovals.contains(unwrapped)) {
-            return false;
-        }
-        return indexOf(unwrapped) >= 0;
+        return indexOf(element) >= 0;
     }
 
     @Override
@@ -264,134 +281,108 @@ public class DeferredEList<E> implements EList<E> {
 
     @Override
     public E get(int index) {
-        return getCombinedView().get(index);
+        return snapshot().get(index);
     }
 
     @Override
     public int indexOf(Object element) {
-        return new ArrayList<Object>(unwrapObjectCollection(getCombinedView())).indexOf(unwrap(element));
+        return unwrapAll(snapshot()).indexOf(unwrap(element));
     }
 
     @Override
     public int lastIndexOf(Object element) {
-        return new ArrayList<Object>(unwrapObjectCollection(getCombinedView())).lastIndexOf(unwrap(element));
+        return unwrapAll(snapshot()).lastIndexOf(unwrap(element));
     }
 
     @Override
     public Object[] toArray() {
-        return getCombinedView().toArray();
+        return snapshot().toArray();
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public <T> T[] toArray(T[] array) {
-        return getCombinedView().toArray(array);
+        return snapshot().toArray(array);
     }
 
     @Override
     public Iterator<E> iterator() {
-        return getCombinedView().iterator();
+        return snapshot().iterator();
     }
 
     @Override
     public ListIterator<E> listIterator() {
-        return getCombinedView().listIterator();
+        return snapshot().listIterator();
     }
 
     @Override
     public ListIterator<E> listIterator(int index) {
-        return getCombinedView().listIterator(index);
+        return snapshot().listIterator(index);
     }
 
     @Override
     public List<E> subList(int fromIndex, int toIndex) {
-        return getCombinedView().subList(fromIndex, toIndex);
-    }
-
-    @Override
-    public boolean retainAll(Collection<?> collection) {
-        // Complex operation - defer as remove of non-retained elements
-        List<E> toRemove = new ArrayList<>();
-        for (E element : getCombinedView()) {
-            if (!collection.contains(element)) {
-                toRemove.add(element);
-            }
-        }
-        return removeAll(toRemove);
+        return snapshot().subList(fromIndex, toIndex);
     }
 
     // ==================== Lifecycle Methods ====================
 
     /**
-     * Clear all pending state after commit.
+     * Forget the pending state.
      *
-     * <p>After {@link OperationQueue#commit()} is called, all pending additions
-     * have been applied to the delegate list. This method clears the pending
-     * state so that subsequent reads only see the delegate list.</p>
-     *
-     * <p>This is important to prevent double-counting: without clearing,
-     * {@link #getCombinedView()} would return both delegate elements AND
-     * pending additions, resulting in 2x the actual element count.</p>
+     * <p>Called after the operations are committed to the real EMF list. From then on, reads use the real list.</p>
      */
-    public void clearPendingState() {
-        pendingAdditions.clear();
-        pendingRemovals.clear();
+    public synchronized void clearPendingState() {
+        view = null;
     }
 
     // ==================== Helper Methods ====================
 
-    private void trackContainer(Object child, EObject parent) {
-        if (containment != null) {
-            queue.setPendingContainer(child, parent, containment);
-        }
-    }
-
     /**
-     * Get a combined view of the delegate list plus pending additions,
-     * minus pending removals.
+     * Get the view for a write. An element that was added to another parent since then is dropped first, because the commit
+     * will have moved it by the time it applies this write.
      */
-    private List<E> getCombinedView() {
-        // Snapshot pending additions in a synchronized block
-        List<E> additionsSnapshot;
-        synchronized (pendingAdditions) {
-            additionsSnapshot = new ArrayList<>(pendingAdditions);
+    private List<E> pendingView() {
+        view = snapshot();
+        return view;
+    }
+
+    /** Add to the end without copying the list, large lists are filled with single adds. */
+    private void append(E element) {
+        if (view == null) {
+            view = snapshot();
         }
+        view.add(element);
+    }
 
-        List<E> combined = new ArrayList<>(delegate.size() + additionsSnapshot.size());
-
-        // Add delegate elements (excluding pending removals)
-        for (E element : delegate) {
-            if (!pendingRemovals.contains(element)) {
-                combined.add(queue.toProxy(element));
+    private synchronized List<E> snapshot() {
+        List<E> source = view != null ? view : delegate;
+        List<E> result = new ArrayList<>(source.size() + 1);
+        for (E element : source) {
+            if (containment == null || isContained(unwrap(element))) {
+                result.add(queue.toProxy(element));
             }
-        }
-
-        // Add pending additions
-        combined.addAll(additionsSnapshot);
-
-        return combined;
-    }
-
-    @SuppressWarnings("unchecked")
-    private E unwrap(Object element) {
-        if (element instanceof DeferredEObject.ProxyMarker) {
-            return (E) ((DeferredEObject.ProxyMarker) element).getDelegate();
-        }
-        return (E) element;
-    }
-
-    @SuppressWarnings("unchecked")
-    private Collection<E> unwrapCollection(Collection<? extends E> collection) {
-        List<E> result = new ArrayList<>(collection.size());
-        for (E element : collection) {
-            result.add(unwrap(element));
         }
         return result;
     }
 
-    private Collection<Object> unwrapObjectCollection(Collection<?> collection) {
-        List<Object> result = new ArrayList<>(collection.size());
-        for (Object element : collection) {
+    private boolean isContained(E unwrapped) {
+        return containment != null && unwrapped instanceof EObject child && queue.isContained(child, owner, containment);
+    }
+
+    private void trackContainer(Object child, EObject parent, long sequence) {
+        if (containment != null) {
+            queue.setPendingContainer(child, parent, containment, sequence);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private E unwrap(Object element) {
+        return (E) DeferredEObject.unwrap(element);
+    }
+
+    private List<E> unwrapAll(Collection<? extends E> collection) {
+        List<E> result = new ArrayList<>(collection.size());
+        for (E element : collection) {
             result.add(unwrap(element));
         }
         return result;

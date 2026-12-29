@@ -86,7 +86,7 @@ public class OperationQueue {
     private final Map<EObject, PendingContainer> pendingContainers = new ConcurrentHashMap<>();
 
     /** The parent is null for a child that was removed. */
-    private record PendingContainer(EObject parent, EReference containment) { }
+    private record PendingContainer(EObject parent, EReference containment, long sequence) { }
 
     EObject proxyFor(EObject delegate, Function<EObject, EObject> factory) {
         return proxies.computeIfAbsent(delegate, factory);
@@ -101,10 +101,25 @@ public class OperationQueue {
         return proxy != null ? (T) proxy : object;
     }
 
-    void setPendingContainer(Object child, EObject parent, EReference containment) {
-        if (deferredMode && child instanceof EObject) {
-            pendingContainers.put((EObject) child, new PendingContainer(parent, containment));
+    /**
+     * @param sequence the sequence of the queued operation. Operations are applied in this order, so the container of the
+     *                 latest one wins, no matter which thread arrives here first
+     */
+    void setPendingContainer(Object child, EObject parent, EReference containment, long sequence) {
+        if (deferredMode && child instanceof EObject eObject) {
+            pendingContainers.merge(eObject, new PendingContainer(parent, containment, sequence),
+                    (current, next) -> next.sequence() > current.sequence() ? next : current);
         }
+    }
+
+    /**
+     * Check if the element will be in the given containment list or reference after the commit.
+     */
+    boolean isContained(EObject delegate, EObject parent, EReference containment) {
+        PendingContainer pending = pendingContainers.get(delegate);
+        EObject container = pending != null ? pending.parent() : delegate.eContainer();
+        EReference feature = pending != null ? pending.containment() : delegate.eContainmentFeature();
+        return DeferredEObject.unwrap(container) == DeferredEObject.unwrap(parent) && feature == containment;
     }
 
     /**

@@ -53,6 +53,7 @@ class UnfinishedTargetVisibilityTest {
 
     static CountDownLatch created;
     static CountDownLatch otherCreated;
+    static CountDownLatch readerArrived;
     static final List<String> namesSeen = new CopyOnWriteArrayList<>();
 
     private ResourceSet sourceResourceSet;
@@ -61,6 +62,8 @@ class UnfinishedTargetVisibilityTest {
 
     @BeforeEach
     void setUp() {
+        // The executor makes one chunk for each processor, the tests need two threads
+        org.junit.jupiter.api.Assumptions.assumeTrue(Runtime.getRuntime().availableProcessors() > 1);
         Resource.Factory.Registry.INSTANCE.getExtensionToFactoryMap().put("*", new XMIResourceFactoryImpl());
         sourceResourceSet = new ResourceSetImpl();
         targetResourceSet = new ResourceSetImpl();
@@ -70,6 +73,7 @@ class UnfinishedTargetVisibilityTest {
         sourceResourceSet.createResource(URI.createURI("test://source.xmi")).getContents().add(sourcePackage);
         created = new CountDownLatch(1);
         otherCreated = new CountDownLatch(1);
+        readerArrived = new CountDownLatch(1);
         namesSeen.clear();
     }
 
@@ -197,6 +201,40 @@ class UnfinishedTargetVisibilityTest {
         assertEquals(2, early.getEClassifiers().size());
     }
 
+    @RepeatedTest(5)
+    @DisplayName("A rule and the rule it extends that need each other in two threads finish without a timeout")
+    void cycleThroughExtendsDoesNotDeadlock() {
+        sourceClassWithReader();
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> transform(ExtendsCycle.class));
+        assertEquals(List.of("found"), namesSeen);
+    }
+
+    @Test
+    @DisplayName("A target created for a rule with @Extends is written through the queue")
+    void inheritedTargetIsDeferred() {
+        sourceClassWithReader();
+        TransformationContext ctx = context(ExtendsPlain.class);
+        ctx.enableStaging();
+        ctx.enableDeferredWrites();
+        EClass target = ctx.equivalent(sourcePackage.getEClassifiers().get(0), "Child");
+        assertEquals("Owner", target.getName());
+        assertNull(hu.blackbelt.judo.zeta.transformation.core.deferred.DeferredEObject.unwrap(target).getName(),
+                "the real object must not change before the commit");
+    }
+
+    @Test
+    @DisplayName("Repeated discriminated lookups give the same object")
+    void discriminatedCloneIsPublishedOnce() {
+        TransformationContext ctx = context(PackageRule.class);
+        ctx.enableStaging();
+        ctx.enableDeferredWrites();
+        EPackage first = ctx.equivalentDiscriminated(sourcePackage, EPackage.class, "Package", "d");
+        EPackage second = ctx.equivalentDiscriminated(sourcePackage, EPackage.class, "Package", "d");
+        assertSame(first, second);
+        first.setNsPrefix("changed");
+        assertEquals("changed", second.getNsPrefix());
+    }
+
     private void sourceClassWithReader() {
         EClass owner = EcoreFactory.eINSTANCE.createEClass();
         owner.setName("Owner");
@@ -208,8 +246,13 @@ class UnfinishedTargetVisibilityTest {
 
     private void transform(Class<?>... rules) {
         TransformationContext ctx = context(rules);
-        TransformationExecutor.builder().registry(ctx.getTransformationRegistry()).context(ctx)
-                .parallel(true).parallelThreshold(1).chunkSize(1).build().transform();
+        TransformationExecutor executor = TransformationExecutor.builder().registry(ctx.getTransformationRegistry())
+                .context(ctx).parallel(true).parallelThreshold(1).chunkSize(1).build();
+        try {
+            executor.transform();
+        } finally {
+            executor.shutdown();
+        }
     }
 
     private TransformationContext context(Class<?>... rules) {
@@ -228,9 +271,10 @@ class UnfinishedTargetVisibilityTest {
 
     static void await(CountDownLatch latch) {
         try {
-            latch.await(5, TimeUnit.SECONDS);
+            assertTrue(latch.await(5, TimeUnit.SECONDS), "the other thread did not arrive");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
         }
     }
 
@@ -245,6 +289,8 @@ class UnfinishedTargetVisibilityTest {
     static EClass slowOwner(EClass source, TransformationContext ctx) {
         EClass target = ctx.createTarget(EClass.class);
         created.countDown();
+        // The reader is about to look up the target. The pause gives it the time to get it, if it does not wait.
+        await(readerArrived);
         pause();
         target.setName(source.getName());
         return target;
@@ -337,6 +383,7 @@ class UnfinishedTargetVisibilityTest {
         public TransformFunction<EAttribute, EAttribute> reader() {
             return (source, ctx) -> {
                 await(created);
+                readerArrived.countDown();
                 EClass owner = ctx.equivalent(source.eContainer(), "Owner");
                 namesSeen.add(String.valueOf(owner.getName()));
                 return ctx.createTarget(EAttribute.class);
@@ -352,8 +399,75 @@ class UnfinishedTargetVisibilityTest {
         public TransformFunction<EAttribute, EAttribute> reader() {
             return (source, ctx) -> {
                 await(created);
+                readerArrived.countDown();
                 EClass owner = ctx.equivalent(source.eContainer(), EClass.class);
                 namesSeen.add(String.valueOf(owner.getName()));
+                return ctx.createTarget(EAttribute.class);
+            };
+        }
+    }
+
+    @hu.blackbelt.judo.zeta.annotation.TransformationContext(source = EClass.class, target = EPackage.class)
+    public static class ExtendsPlain {
+        @TransformRule(name = "Parent")
+        @Transform(type = EClass.class)
+        @Lazy
+        public TransformFunction<EClass, EClass> parent() {
+            return (source, ctx) -> {
+                EClass target = ctx.createTarget(EClass.class);
+                target.setName(source.getName());
+                return target;
+            };
+        }
+
+        @TransformRule(name = "Child")
+        @Extends("Parent")
+        @Transform(type = EClass.class)
+        @Lazy
+        public TransformFunction<EClass, EClass> child() {
+            return (source, ctx) -> ctx.createTarget(EClass.class);
+        }
+    }
+
+    /**
+     * The reader runs Parent, which needs Child. At the same time Child runs in the other thread and needs Parent.
+     */
+    @hu.blackbelt.judo.zeta.annotation.TransformationContext(source = EClass.class, target = EPackage.class)
+    public static class ExtendsCycle {
+        @TransformRule(name = "Parent")
+        @Transform(type = EClass.class)
+        @Lazy
+        public TransformFunction<EClass, EClass> parent() {
+            return (source, ctx) -> {
+                EClass target = ctx.createTarget(EClass.class);
+                created.countDown();
+                pause();
+                EClass child = ctx.equivalent(source, "Child");
+                namesSeen.add(child != null ? "found" : "null");
+                return target;
+            };
+        }
+
+        @TransformRule(name = "Child")
+        @Extends("Parent")
+        @Transform(type = EClass.class)
+        @Greedy
+        @Guard(method = "parentRuns")
+        public TransformFunction<EClass, EClass> child() {
+            return (source, ctx) -> ctx.createTarget(EClass.class);
+        }
+
+        public boolean parentRuns(EObject source, TransformationContext ctx) {
+            await(created);
+            return true;
+        }
+
+        @TransformRule(name = "Starter")
+        @Transform(type = EAttribute.class)
+        @Greedy
+        public TransformFunction<EAttribute, EAttribute> starter() {
+            return (source, ctx) -> {
+                ctx.equivalent(source.eContainer(), "Parent");
                 return ctx.createTarget(EAttribute.class);
             };
         }

@@ -716,8 +716,9 @@ public class TransformationContext {
 
         // Acquire lock
         ReentrantLock lock = resolutionCache.getLockFor(source, rule.getName());
-        if (!acquireRuleLock(lock, source, rule.getName())) {
-            return getUnfinishedTarget(source, rule.getName());
+        EObject unfinished = acquireRuleLock(lock, source, rule.getName());
+        if (unfinished != null) {
+            return unfinished;
         }
 
         try {
@@ -759,7 +760,7 @@ public class TransformationContext {
                 inProgress.remove(ruleKey);
             }
         } finally {
-            lock.unlock();
+            releaseRuleLock(lock, source, rule.getName());
         }
     }
 
@@ -1443,6 +1444,7 @@ public class TransformationContext {
                         counters.merge(ruleKey, 1, Integer::sum);
                         counters.merge(typeKey, 1, Integer::sum);
                     }
+                    rememberUnfinishedTarget(source, rule, preCreated);
                     return targetType.cast(preCreated);
                 }
             }
@@ -1583,32 +1585,61 @@ public class TransformationContext {
     /**
      * Wait for the lock of a rule.
      *
-     * @return true if the lock is held, false if the rule runs in a thread that waits for this one. The caller must then
-     *         continue with {@link #getUnfinishedTarget}
+     * @return null if the lock is held. If the rule runs in a thread that waits for this one: its unfinished target, which
+     *         the caller must use without the lock
      */
-    private boolean acquireRuleLock(ReentrantLock lock, EObject source, String ruleName) {
+    EObject acquireRuleLock(ReentrantLock lock, EObject source, String ruleName) {
+        RuleCacheKey key = new RuleCacheKey(source, ruleName);
+        EObject[] unfinished = new EObject[1];
         ElementResolutionCache.LockResult result;
         try {
-            result = resolutionCache.acquire(lock, () -> getUnfinishedTarget(source, ruleName) != null, RULE_LOCK_TIMEOUT_SECONDS);
+            result = resolutionCache.acquire(lock, () -> (unfinished[0] = unfinishedTargets.get(key)) != null, RULE_LOCK_TIMEOUT_SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("Interrupted while waiting for rule " + ruleName + " on " + source, e);
         }
         switch (result) {
             case ACQUIRED:
-                return true;
+                return null;
             case CYCLE:
                 LOG.debug("Rule {} on {} waits for this thread, continuing with its unfinished target", ruleName, source);
-                return false;
+                return unfinished[0];
             default:
                 throw new RuntimeException("Potential deadlock detected: timeout waiting for rule " + ruleName + " on "
                         + source.eClass().getName() + ". This may indicate circular rule dependencies.");
         }
     }
 
-    private EObject getUnfinishedTarget(EObject source, String ruleName) {
-        return unfinishedTargets.get(new RuleCacheKey(source, ruleName));
+    /**
+     * Release the lock of a rule. The unfinished target is forgotten first, so that a later execution, for example after an
+     * error, does not leave an abandoned target to other threads.
+     */
+    void releaseRuleLock(ReentrantLock lock, EObject source, String ruleName) {
+        if (lock.getHoldCount() == 1) {
+            forgetUnfinishedTarget(source, ruleName);
+        }
+        lock.unlock();
     }
+
+    /** Must be called while the rule lock is held. */
+    void forgetUnfinishedTarget(EObject source, String ruleName) {
+        unfinishedTargets.remove(new RuleCacheKey(source, ruleName));
+    }
+
+    /**
+     * Prepare a target that a rule with {@code @Extends} created before its parent rules run, like a target of
+     * {@link #createTarget(Class)}.
+     */
+    <T extends EObject> T publishInheritedTarget(T target, EObject source, TransformRuleDescriptor rule) {
+        if (target == null) {
+            return null;
+        }
+        T published = wrapTarget(target);
+        setStructuredIdOnTarget(published, source, rule.getName());
+        rememberUnfinishedTarget(source, rule, published);
+        return published;
+    }
+
 
     /**
      * Add an element to the target resource as a root element.
@@ -1852,8 +1883,9 @@ public class TransformationContext {
                     // Acquire per-rule lock for thread-safe execution
                     long lockStartNanos = TransformationMetrics.isEnabled() ? System.nanoTime() : 0;
                     ReentrantLock lock = resolutionCache.getLockFor(source, rule.getName());
-                    if (!acquireRuleLock(lock, source, rule.getName())) {
-                        return (T) getUnfinishedTarget(source, rule.getName());
+                    EObject unfinished = acquireRuleLock(lock, source, rule.getName());
+                    if (unfinished != null) {
+                        return (T) unfinished;
                     }
                     if (TransformationMetrics.isEnabled()) {
                         TransformationMetrics.addLockWaitNanos(System.nanoTime() - lockStartNanos);
@@ -1925,7 +1957,7 @@ public class TransformationContext {
                             inProgress.remove(key);
                         }
                     } finally {
-                        lock.unlock();
+                        releaseRuleLock(lock, source, rule.getName());
                     }
                 }
             } // End of first IF
@@ -2015,8 +2047,9 @@ public class TransformationContext {
                             // RuleB calls equivalent(A) from different threads)
                             long lockStartNanos = TransformationMetrics.isEnabled() ? System.nanoTime() : 0;
                             ReentrantLock lock = resolutionCache.getLockFor(source, canonicalRuleName);
-                            if (!acquireRuleLock(lock, source, canonicalRuleName)) {
-                                return (T) getUnfinishedTarget(source, canonicalRuleName);
+                            EObject unfinished = acquireRuleLock(lock, source, canonicalRuleName);
+                            if (unfinished != null) {
+                                return (T) unfinished;
                             }
                             if (TransformationMetrics.isEnabled()) {
                                 TransformationMetrics.addLockWaitNanos(System.nanoTime() - lockStartNanos);
@@ -2078,7 +2111,7 @@ public class TransformationContext {
                                     inProgress.remove(key);
                                 }
                             } finally {
-                                lock.unlock();
+                                releaseRuleLock(lock, source, canonicalRuleName);
                             }
                         }
                     }
@@ -2286,8 +2319,9 @@ public class TransformationContext {
 
             // Acquire per-rule lock for thread-safe execution
             ReentrantLock lock = resolutionCache.getLockFor(source, ruleName);
-            if (!acquireRuleLock(lock, source, ruleName)) {
-                return (T) getUnfinishedTarget(source, ruleName);
+            EObject unfinished = acquireRuleLock(lock, source, ruleName);
+            if (unfinished != null) {
+                return (T) unfinished;
             }
             try {
                 // Double-check after acquiring lock (another thread may have completed)
@@ -2337,7 +2371,7 @@ public class TransformationContext {
                     inProgress.remove(ruleKey);
                 }
             } finally {
-                lock.unlock();
+                releaseRuleLock(lock, source, ruleName);
             }
         } finally {
             if (TransformationMetrics.isEnabled()) {
@@ -2378,10 +2412,11 @@ public class TransformationContext {
                 if (existingByXmiId != null && resolutionCache.isRunningInOtherThread(source, ruleName)) {
                     // The target exists, but another thread is still filling it
                     ReentrantLock lock = resolutionCache.getLockFor(source, ruleName);
-                    if (!acquireRuleLock(lock, source, ruleName)) {
-                        return (T) getUnfinishedTarget(source, ruleName);
+                    EObject unfinished = acquireRuleLock(lock, source, ruleName);
+                    if (unfinished != null) {
+                        return (T) unfinished;
                     }
-                    lock.unlock();
+                    releaseRuleLock(lock, source, ruleName);
                     return resolutionCache.getByRule(source, ruleName);
                 }
                 if (existingByXmiId != null) {
@@ -2619,8 +2654,9 @@ public class TransformationContext {
                             if (original == null) {
                                 // Acquire per-rule lock for thread-safe execution
                             ReentrantLock lock = resolutionCache.getLockFor(source, ruleName);
-                            if (!acquireRuleLock(lock, source, ruleName)) {
-                                original = (T) getUnfinishedTarget(source, ruleName);
+                            EObject unfinished = acquireRuleLock(lock, source, ruleName);
+                            if (unfinished != null) {
+                                original = (T) unfinished;
                             } else try {
                                 // Double-check after acquiring lock
                                 existing = resolutionCache.getByRule(source, ruleName);
@@ -2686,7 +2722,7 @@ public class TransformationContext {
                                     }
                                 }
                             } finally {
-                                lock.unlock();
+                                releaseRuleLock(lock, source, ruleName);
                             }
                             }  // end if (original == null) for lock/execute
                     }
@@ -2930,7 +2966,8 @@ public class TransformationContext {
                 // Format: <source-path>/<rule-name>/(discriminator/<discriminator-value>)
                 // When customId is provided, it overrides the generated ID
                 String discriminatedId = resolveDiscriminatedId(customId, source, ruleName, effectiveDiscriminator, original);
-                setElementId(clone, discriminatedId);
+                T published = wrapTarget(clone);
+                setElementIdInternal(clone, discriminatedId, published);
 
                 // Check if the rule is @Detached - detached rules don't add to Resource
                 // The caller is responsible for adding to the appropriate container
@@ -2973,7 +3010,6 @@ public class TransformationContext {
                 // e.g., page.getActions().add(clone)
 
                 // Cache discriminated result
-                T published = wrapTarget(clone);
                 resolutionCache.addDiscriminatedMapping(source, published, ruleName, effectiveDiscriminator);
 
                 // Option B.1: Also store in discriminator-only cache when enabled
@@ -3117,8 +3153,9 @@ public class TransformationContext {
 
             // Acquire per-rule lock for thread-safe execution
             ReentrantLock lock = resolutionCache.getLockFor(source, parentRuleName);
-            if (!acquireRuleLock(lock, source, parentRuleName)) {
-                return (T) getUnfinishedTarget(source, parentRuleName);
+            EObject unfinished = acquireRuleLock(lock, source, parentRuleName);
+            if (unfinished != null) {
+                return (T) unfinished;
             }
             try {
                 // Double-check after acquiring lock (another thread may have completed)
@@ -3148,7 +3185,7 @@ public class TransformationContext {
                 }
                 return (T) result;
             } finally {
-                lock.unlock();
+                releaseRuleLock(lock, source, parentRuleName);
             }
         } finally {
             // Restore previous inheritance state

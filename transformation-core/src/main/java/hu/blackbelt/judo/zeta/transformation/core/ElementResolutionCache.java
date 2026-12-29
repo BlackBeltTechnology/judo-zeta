@@ -29,6 +29,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -617,6 +618,26 @@ public class ElementResolutionCache {
             Supplier<T> ruleExecutor,
             boolean isPrimary
     ) {
+        return getOrCreate(source, ruleName, ruleExecutor, isPrimary, lock -> {
+            lock.lock();
+            return null;
+        });
+    }
+
+    /**
+     * Atomic get-or-create operation for a caller that can hold other rule locks.
+     *
+     * @param lockAcquirer gets the rule lock and returns null, or returns the unfinished target if waiting for the lock would
+     *                     be a deadlock
+     */
+    @SuppressWarnings("unchecked")
+    <T extends EObject> T getOrCreate(
+            EObject source,
+            String ruleName,
+            Supplier<T> ruleExecutor,
+            boolean isPrimary,
+            Function<ReentrantLock, T> lockAcquirer
+    ) {
         if (source == null || ruleName == null) {
             return null;
         }
@@ -673,7 +694,10 @@ public class ElementResolutionCache {
 
         // PARALLEL MODE: Use locking for thread safety
         ReentrantLock lock = getLockFor(source, ruleName);
-        lock.lock();
+        T unfinished = lockAcquirer.apply(lock);
+        if (unfinished != null) {
+            return unfinished;
+        }
         try {
             // Double-check after acquiring lock (with timing)
             long t2 = metricsEnabled ? System.nanoTime() : 0;
