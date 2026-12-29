@@ -707,7 +707,7 @@ Eclipse Public License 2.0 (EPL-2.0)
 
 Copyright (c) 2018-2025 BlackBelt Technology
 
-See [LICENSE](LICENSE) file for full license text.
+See [LICENSE.txt](LICENSE.txt) file for full license text.
 
 ## Support
 
