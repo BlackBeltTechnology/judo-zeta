@@ -426,8 +426,7 @@ public class TransformRuleDescriptor {
 
         TransformationMetrics.recordGuardCacheMiss();
         boolean result = guard.evaluate(source, context);
-        context.putGuardResult(guardMethod, source, result);
-        return result;
+        return context.putGuardResult(guardMethod, source, result);
     }
 
     /**
@@ -470,8 +469,7 @@ public class TransformRuleDescriptor {
             TransformationMetrics.recordGuardCacheMiss();
             TransformGuard guard = getGuard();
             boolean result = guard == null || guard.evaluate(source, context);
-            context.putGuardResult(guardMethod, source, result);
-            return result;
+            return context.putGuardResult(guardMethod, source, result);
         }
     }
 

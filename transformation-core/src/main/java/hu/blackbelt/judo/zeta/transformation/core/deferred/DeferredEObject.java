@@ -98,7 +98,7 @@ public class DeferredEObject implements InvocationHandler {
 
     private static final Set<String> PASSTHROUGH_METHODS = Set.of(
             "equals", "hashCode", "toString", "getClass",
-            "eClass", "eResource", "eContainer", "eContainingFeature",
+            "eClass", "eResource", "eContainingFeature",
             "eContainmentFeature", "eContents", "eCrossReferences",
             "eAllContents", "eIsProxy", "eAdapters"
     );
@@ -138,6 +138,10 @@ public class DeferredEObject implements InvocationHandler {
             return delegate;
         }
 
+        return (T) queue.proxyFor(delegate, d -> newProxy(d, queue));
+    }
+
+    private static EObject newProxy(EObject delegate, OperationQueue queue) {
         DeferredEObject handler = new DeferredEObject(delegate, queue);
 
         // Get all interfaces the delegate implements
@@ -147,7 +151,7 @@ public class DeferredEObject implements InvocationHandler {
         Class<?>[] allInterfaces = Arrays.copyOf(interfaces, interfaces.length + 1);
         allInterfaces[interfaces.length] = ProxyMarker.class;
 
-        return (T) Proxy.newProxyInstance(
+        return (EObject) Proxy.newProxyInstance(
                 delegate.getClass().getClassLoader(),
                 allInterfaces,
                 handler
@@ -233,11 +237,16 @@ public class DeferredEObject implements InvocationHandler {
             return method.invoke(delegate, args);
         }
 
+        // The real object does not know a container that is still queued
+        if ("eContainer".equals(methodName) && args == null) {
+            return queue.containerOf(delegate);
+        }
+
         // Handle eSet
         if ("eSet".equals(methodName) && args != null && args.length == 2) {
             EStructuralFeature feature = (EStructuralFeature) args[0];
             Object value = args[1];
-            handleSet(feature, value);
+            handleSet(proxy, feature, value);
             return null;
         }
 
@@ -251,7 +260,7 @@ public class DeferredEObject implements InvocationHandler {
         // Handle eGet
         if ("eGet".equals(methodName) && args != null && args.length >= 1) {
             EStructuralFeature feature = (EStructuralFeature) args[0];
-            return handleGet(feature);
+            return handleGet(proxy, feature);
         }
 
         // Handle setXxx methods
@@ -259,7 +268,7 @@ public class DeferredEObject implements InvocationHandler {
             String featureName = decapitalize(methodName.substring(3));
             EStructuralFeature feature = findFeature(featureName);
             if (feature != null) {
-                handleSet(feature, args[0]);
+                handleSet(proxy, feature, args[0]);
                 return null;
             }
         }
@@ -271,15 +280,15 @@ public class DeferredEObject implements InvocationHandler {
             if (feature != null && feature.isMany()) {
                 // Don't wrap EMap (e.g., EAnnotation.getDetails()) - it has special semantics
                 // that DeferredEList doesn't support (put, get by key, etc.)
-                Object realValue = delegate.eGet(feature);
+                Object realValue = readDelegate(feature);
                 if (realValue instanceof EMap) {
                     return realValue;
                 }
-                return getWrappedList(feature);
+                return getWrappedList(proxy, feature);
             }
             // Single-valued getter - check pending values
             if (feature != null) {
-                return handleGet(feature);
+                return handleGet(proxy, feature);
             }
         }
 
@@ -288,7 +297,7 @@ public class DeferredEObject implements InvocationHandler {
             String featureName = decapitalize(methodName.substring(2));
             EStructuralFeature feature = findFeature(featureName);
             if (feature != null) {
-                return handleGet(feature);
+                return handleGet(proxy, feature);
             }
         }
 
@@ -296,7 +305,26 @@ public class DeferredEObject implements InvocationHandler {
         return method.invoke(delegate, unwrapArgs(args));
     }
 
-    private void handleSet(EStructuralFeature feature, Object value) {
+    /**
+     * Remember the new container when a reference changes it, from the parent side or from the child side.
+     */
+    private void trackContainer(Object proxy, EStructuralFeature feature, Object value) {
+        if (feature instanceof EReference reference) {
+            if (reference.isContainment()) {
+                Object previous = pendingValues.containsKey(feature) ? pendingValues.get(feature) : readDelegate(feature);
+                if (previous != null) {
+                    queue.setPendingContainer(unwrap(previous), null, reference);
+                }
+                queue.setPendingContainer(unwrap(value), (EObject) proxy, reference);
+            } else if (reference.isContainer()) {
+                queue.setPendingContainer(delegate, queue.toProxy((EObject) value), reference.getEOpposite());
+            }
+        }
+    }
+
+    private void handleSet(Object proxy, EStructuralFeature feature, Object value) {
+        trackContainer(proxy, feature, value);
+
         // Store pending value (may be proxy) for read-after-write consistency
         if (value != null) {
             pendingValues.put(feature, value);
@@ -327,7 +355,11 @@ public class DeferredEObject implements InvocationHandler {
         ));
     }
 
-    private Object handleGet(EStructuralFeature feature) {
+    private Object handleGet(Object proxy, EStructuralFeature feature) {
+        if (feature instanceof EReference reference && reference.isContainer()) {
+            return queue.containerOf(delegate, reference);
+        }
+
         // Check pending values first (read-after-write consistency)
         Object pending = pendingValues.get(feature);
         if (pending != null) {
@@ -336,16 +368,16 @@ public class DeferredEObject implements InvocationHandler {
 
         // For lists, return wrapped list (but not EMap)
         if (feature.isMany()) {
-            Object realValue = delegate.eGet(feature);
+            Object realValue = readDelegate(feature);
             // Don't wrap EMap - it has special semantics that DeferredEList doesn't support
             if (realValue instanceof EMap) {
                 return realValue;
             }
-            return getWrappedList(feature);
+            return getWrappedList(proxy, feature);
         }
 
         // Delegate to real object
-        return delegate.eGet(feature);
+        return queue.toProxy(readDelegate(feature));
     }
 
     /**
@@ -384,11 +416,21 @@ public class DeferredEObject implements InvocationHandler {
         }
     }
 
+    /**
+     * Read from the real object. The first read of an EMF object allocates its storage and its lists without
+     * synchronization, so two threads reading at the same time can corrupt it.
+     */
+    private Object readDelegate(EStructuralFeature feature) {
+        synchronized (delegate) {
+            return delegate.eGet(feature);
+        }
+    }
+
     @SuppressWarnings("unchecked")
-    private <T> DeferredEList<T> getWrappedList(EStructuralFeature feature) {
+    private <T> DeferredEList<T> getWrappedList(Object proxy, EStructuralFeature feature) {
         return (DeferredEList<T>) wrappedLists.computeIfAbsent(feature, f -> {
-            EList<T> realList = (EList<T>) delegate.eGet(f);
-            return new DeferredEList<>(realList, delegate, f, queue);
+            EList<T> realList = (EList<T>) readDelegate(f);
+            return new DeferredEList<>(realList, delegate, (EObject) proxy, f, queue);
         });
     }
 
