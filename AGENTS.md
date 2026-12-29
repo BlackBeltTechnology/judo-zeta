@@ -163,7 +163,7 @@ reading order is:
 | Eclipse EMF | 2.38.0+ | Metamodel foundation |
 | OSGi | 7.0.0 | Modularity framework |
 | SLF4J + Logback | 2.0.16 / 1.5.12 | Logging |
-| Lombok | 1.18.34 | Annotation processing |
+| Lombok | 1.18.48 | Annotation processing |
 | JUnit Jupiter | 5.11.3 | Testing |
 | Apache Karaf | 4.4.7 | OSGi runtime (integration tests) |
 | Pax Exam | 4.13.5 | OSGi integration testing |

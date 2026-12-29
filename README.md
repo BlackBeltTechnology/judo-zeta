@@ -129,7 +129,7 @@ judo-zeta/
 - **Apache Karaf 4.4.7** - OSGi runtime for testing
 - **Pax Exam 4.13.5** - OSGi integration testing
 - **JUnit Jupiter 5.11.3** - Unit testing
-- **Lombok 1.18.34** - Annotation processing
+- **Lombok 1.18.48** - Annotation processing
 
 ## Documentation
 
