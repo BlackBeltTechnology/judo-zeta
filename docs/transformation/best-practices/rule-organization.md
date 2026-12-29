@@ -85,6 +85,9 @@ registry.register(ReferenceTransformations.class);
 registry.register(OperationTransformations.class);
 ```
 
+Within a class, rules are in the order of the source file. Moving a rule method can therefore change the order of the
+generated elements. Do not rely on the order to get the result of another rule, use `equivalent()`.
+
 ## Module Organization for Large Projects
 
 ```
