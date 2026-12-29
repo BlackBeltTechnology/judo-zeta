@@ -88,7 +88,7 @@
 		<osgi-utils-version>1.1.1.20261228_151105_bdf43498_develop</osgi-utils-version>
 		<karaf-features-version>2.0.2.20261227_234101_a1961fe9_develop</karaf-features-version>
 		<pax-exam-version>4.13.5</pax-exam-version>
-		<lombok-version>1.18.34</lombok-version>
+		<lombok-version>1.18.48</lombok-version>
 
 		<platformSystemProperties />
 		<moduleProperties />
@@ -101,7 +101,7 @@
 		<sonar.java.coveragePlugin>jacoco</sonar.java.coveragePlugin>
 		<sonar.language>java</sonar.language>
 		<sonar.java.source>${java.version}</sonar.java.source>
-		<jacoco.version>0.8.12</jacoco.version>
+		<jacoco.version>0.8.16</jacoco.version>
 
 	</properties>
 
@@ -236,6 +236,9 @@
 					<groupId>org.apache.maven.plugins</groupId>
 					<artifactId>maven-compiler-plugin</artifactId>
 					<version>3.13.0</version>
+					<configuration>
+						<proc>full</proc>
+					</configuration>
 				</plugin>
 
 				<plugin>
