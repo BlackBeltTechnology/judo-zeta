@@ -43,21 +43,31 @@ final class SourceOrder {
     static List<Method> sort(Method[] methods, Map<String, Integer> positions) {
         List<Method> sorted = new ArrayList<>(Arrays.asList(methods));
         sorted.sort(Comparator.comparing((Method method) -> positions.getOrDefault(signature(method), Integer.MAX_VALUE))
+                .thenComparing(Method::getName)
                 .thenComparing(SourceOrder::signature));
         return sorted;
     }
 
     static Map<String, Integer> positionsInClassFile(Class<?> type) {
         String file = type.getName().substring(type.getName().lastIndexOf('.') + 1) + ".class";
-        try (InputStream stream = type.getResourceAsStream(file)) {
-            if (stream != null) {
-                return readMethods(new DataInputStream(new BufferedInputStream(stream)));
-            }
-            LOG.warn("No class file found for {}, its rules are ordered by method name", type.getName());
-        } catch (IOException e) {
-            LOG.warn("Cannot read the class file of {}, its rules are ordered by method name", type.getName(), e);
+        return positions(type.getName(), type.getResourceAsStream(file));
+    }
+
+    /**
+     * @param classFile the content of the class file, null if it was not found. It is closed.
+     * @return the position of each method, empty if the class file cannot be read
+     */
+    static Map<String, Integer> positions(String typeName, InputStream classFile) {
+        if (classFile == null) {
+            LOG.warn("No class file found for {}, its rules are ordered by method name", typeName);
+            return Map.of();
         }
-        return Map.of();
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(classFile))) {
+            return readMethods(in);
+        } catch (IOException | IndexOutOfBoundsException e) {
+            LOG.warn("Cannot read the class file of {}, its rules are ordered by method name", typeName, e);
+            return Map.of();
+        }
     }
 
     private static String signature(Method method) {

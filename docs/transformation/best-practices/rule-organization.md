@@ -85,7 +85,12 @@ registry.register(ReferenceTransformations.class);
 registry.register(OperationTransformations.class);
 ```
 
-Within a class, rules are in the order of the source file. Moving a rule method can therefore change the order of the
+Rules are grouped by source type, in the order in which the source types were first registered. Within a group, the rules
+of a class are in the order of the source file. A class with rules for `EntityType`, `Attribute` and again `EntityType` runs
+both `EntityType` rules first. Multi-source rules run after all others. If the class file cannot be read, Zeta logs a warning
+and orders the rules by method name.
+
+Moving a rule method can therefore change the order of the
 generated elements. Do not rely on the order to get the result of another rule, use `equivalent()`.
 
 ## Module Organization for Large Projects

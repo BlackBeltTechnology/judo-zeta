@@ -20,7 +20,7 @@
 
 ## Rule Execution Order
 
-Rules execute in **registration order** within each phase. Within a class, rules are in the order of the source file.
+Rules execute in **registration order** within each phase. Rules are grouped by source type (first registered first); within a group, the rules of a class are in the order of the source file.
 
 1. **Eager Phase**: All non-lazy, non-abstract rules
 2. **Lazy Phase**: On-demand via `equivalent()` calls

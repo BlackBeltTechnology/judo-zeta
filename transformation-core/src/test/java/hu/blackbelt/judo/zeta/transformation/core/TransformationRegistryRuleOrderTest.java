@@ -3,9 +3,11 @@ package hu.blackbelt.judo.zeta.transformation.core;
 import hu.blackbelt.judo.zeta.annotation.Transform;
 import hu.blackbelt.judo.zeta.annotation.TransformRule;
 import org.eclipse.emf.ecore.EClass;
+import org.eclipse.emf.ecore.EPackage;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,8 +42,28 @@ class TransformationRegistryRuleOrderTest {
     }
 
     @Test
-    void withoutClassFileTheOrderIsStillStable() {
+    void rulesAreGroupedBySourceType() {
+        TransformationRegistry registry = new TransformationRegistry();
+        registry.register(MixedTypes.class);
+        assertEquals(List.of("Class 1", "Class 2", "Package"),
+                registry.getOrderedEagerRules().stream().map(TransformRuleDescriptor::getName).toList());
+    }
+
+    @Test
+    void withoutClassFileTheMethodNameDecides() {
         assertSameForAnyOrder(Map.of());
+        assertEquals(List.of("a", "a$"), SourceOrder.sort(SimilarNames.class.getDeclaredMethods(), Map.of()).stream()
+                .filter(method -> !method.isSynthetic()).map(Method::getName).toList());
+    }
+
+    @Test
+    void damagedClassFileIsReported() {
+        // magic, version, empty constant pool, access flags, this, super, no interfaces, no fields, one method with name 65535
+        byte[] damaged = {(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 1, 0, 0, (byte) 0xFF, (byte) 0xFF, 0, 1, 0, 0};
+        assertEquals(Map.of(), SourceOrder.positions("Damaged", new ByteArrayInputStream(damaged)));
+        assertEquals(Map.of(), SourceOrder.positions("Truncated", new ByteArrayInputStream(damaged, 0, 12)));
+        assertEquals(Map.of(), SourceOrder.positions("Missing", null));
     }
 
     @Test
@@ -100,6 +122,36 @@ class TransformationRegistryRuleOrderTest {
         @Transform(type = EClass.class)
         public TransformFunction<EClass, EClass> aaa() {
             return (source, ctx) -> null;
+        }
+    }
+
+    @hu.blackbelt.judo.zeta.annotation.TransformationContext(source = EClass.class, target = EClass.class)
+    public static class MixedTypes {
+        @TransformRule(name = "Class 1")
+        @Transform(type = EClass.class)
+        public TransformFunction<EClass, EClass> first() {
+            return (source, ctx) -> null;
+        }
+
+        @TransformRule(name = "Package")
+        @Transform(type = EPackage.class)
+        public TransformFunction<EPackage, EPackage> second() {
+            return (source, ctx) -> null;
+        }
+
+        @TransformRule(name = "Class 2")
+        @Transform(type = EClass.class)
+        public TransformFunction<EClass, EClass> third() {
+            return (source, ctx) -> null;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    static class SimilarNames {
+        void a$() {
+        }
+
+        void a() {
         }
     }
 
