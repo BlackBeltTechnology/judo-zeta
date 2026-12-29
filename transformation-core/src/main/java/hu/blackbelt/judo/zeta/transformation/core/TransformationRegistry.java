@@ -108,7 +108,7 @@ public class TransformationRegistry {
             Object instance = transformationClass.getDeclaredConstructor().newInstance();
 
             // Scan for transformation rules
-            for (Method method : transformationClass.getDeclaredMethods()) {
+            for (Method method : SourceOrder.methodsOf(transformationClass)) {
                 TransformRule ruleAnnotation = method.getAnnotation(TransformRule.class);
 
                 if (ruleAnnotation != null) {
@@ -475,8 +475,9 @@ public class TransformationRegistry {
     /**
      * Get all eager rules in registration order, suitable for rule-by-rule execution.
      *
-     * <p>Returns rules in the exact order they were registered (class registration order,
-     * then within-class declaration order). Filters out lazy, abstract, and multi-source rules.
+     * <p>The rules are grouped by source type, in the order in which the source types were first registered. Within a
+     * group they are in registration order (class registration order, then the order in the source file, see
+     * {@link SourceOrder}). Filters out lazy, abstract, and multi-source rules.
      * This mirrors ETL's module import ordering where each rule processes all matching
      * elements before the next rule begins.</p>
      *
