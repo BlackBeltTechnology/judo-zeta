@@ -158,7 +158,7 @@ When parallel chunks trigger the same lazy rule for the same source concurrently
 
 ### Requirement: Ordered Eager Rule Access
 
-The `TransformationRegistry` SHALL provide a method to retrieve all eager rules in registration order, suitable for rule-by-rule iteration. The method SHALL filter out lazy, abstract, and multi-source rules.
+The `TransformationRegistry` SHALL provide a method to retrieve all eager rules in registration order, suitable for rule-by-rule iteration. Rules of the same class SHALL be in the order of the source file, read from the class file. If the class file cannot be read, they SHALL be ordered by method name. The order SHALL NOT depend on `Class.getDeclaredMethods()`, which can change with each start of the JVM. The method SHALL filter out lazy, abstract, and multi-source rules.
 
 #### Scenario: getOrderedEagerRules returns rules in registration order
 
@@ -168,6 +168,12 @@ The `TransformationRegistry` SHALL provide a method to retrieve all eager rules 
 - **AND** lazy rules SHALL be excluded
 - **AND** abstract rules SHALL be excluded
 - **AND** multi-source rules SHALL be excluded
+
+#### Scenario: Rule order is the same in each JVM
+
+- **GIVEN** the same transformation classes, registered in the same order
+- **WHEN** `registry.getOrderedEagerRules()` is called in different JVMs
+- **THEN** the order of the rules SHALL be the same
 
 #### Scenario: Activity-based rules excluded from ordered eager rules
 

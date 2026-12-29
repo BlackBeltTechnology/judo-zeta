@@ -152,7 +152,7 @@ Operation createOp = ctx.equivalentDiscriminated(
 ## Execution Order
 
 1. `@PreExecution` hooks
-2. Eager rules (non-lazy, non-abstract) - in registration order
+2. Eager rules (non-lazy, non-abstract) - in registration order, source order within a class
 3. Lazy rules - on-demand via `equivalent()`
 4. `@PostExecution` hooks
 
