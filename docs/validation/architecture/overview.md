@@ -499,7 +499,7 @@ graph TD
         OSGI[OSGi Core<br/>7.0.0]
         SLF4J[SLF4J<br/>2.0.16]
         LOMBOK[Lombok<br/>1.18.34]
-        KARAF[Apache Karaf<br/>4.4.7]
+        KARAF[Apache Karaf<br/>4.5.1]
         PAXEXAM[Pax Exam<br/>4.13.5]
     end
 
@@ -535,7 +535,7 @@ graph TD
 - Type: Integration Test Suite
 - Purpose: OSGi/Karaf integration testing
 - Framework: Pax Exam 4.13.5
-- Runtime: Apache Karaf 4.4.7
+- Runtime: Apache Karaf 4.5.1
 
 ### External Dependencies
 
@@ -547,7 +547,7 @@ graph TD
 | Logback | 1.5.12 | test | Logging implementation |
 | Lombok | 1.18.34 | provided | Annotation processing |
 | JUnit Jupiter | 5.11.3 | test | Unit testing |
-| Apache Karaf | 4.4.7 | test | OSGi runtime |
+| Apache Karaf | 4.5.1 | test | OSGi runtime |
 | Pax Exam | 4.13.5 | test | OSGi integration testing |
 
 ---

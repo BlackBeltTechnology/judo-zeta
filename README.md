@@ -126,7 +126,7 @@ judo-zeta/
 - **Maven 3.9.4+** - Build system with wrapper included
 - **Eclipse EMF 2.38.0+** - Metamodel foundation
 - **OSGi 7.0.0** - Modularity framework
-- **Apache Karaf 4.4.7** - OSGi runtime for testing
+- **Apache Karaf 4.5.1** - OSGi runtime for testing
 - **Pax Exam 4.13.5** - OSGi integration testing
 - **JUnit Jupiter 5.11.3** - Unit testing
 - **Lombok 1.18.48** - Annotation processing
