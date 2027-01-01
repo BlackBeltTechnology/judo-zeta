@@ -192,7 +192,7 @@ OSGi container doesn't have required EMF bundles installed.
 
 ```bash
 # Install EMF feature
-karaf@root()> feature:repo-add mvn:org.apache.karaf.features/enterprise/4.4.7/xml/features
+karaf@root()> feature:repo-add mvn:org.apache.karaf.features/enterprise/4.5.1/xml/features
 
 # Install EMF bundles
 karaf@root()> feature:install emf
